@@ -1,0 +1,45 @@
+cmake_minimum_required(VERSION 3.20)
+project(NppMCP VERSION 1.0.0 LANGUAGES CXX OBJCXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_OBJCXX_STANDARD 17)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0")
+set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64")
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+# Host plugin interface + Scintilla (read-only; NO host changes for Phase 1).
+set(NPP_MACOS_DIR      "${CMAKE_SOURCE_DIR}/../../notepad-plus-plus-macos")
+set(NPP_PLUGIN_INCLUDE "${NPP_MACOS_DIR}/src")
+set(SCINTILLA_INCLUDE  "${NPP_MACOS_DIR}/scintilla/include")
+
+add_library(NppMCP SHARED
+    src/PluginEntry.mm
+    src/NppMcpServer.mm
+    src/NppMcpController.mm
+    src/NppMcpPanel.mm)
+
+target_include_directories(NppMCP PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${NPP_PLUGIN_INCLUDE}
+    ${SCINTILLA_INCLUDE})
+
+target_link_libraries(NppMCP PRIVATE "-framework Cocoa")
+
+target_compile_options(NppMCP PRIVATE
+    -Wall -Wno-unused-parameter -fvisibility=hidden
+    $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+
+set_target_properties(NppMCP PROPERTIES PREFIX "" SUFFIX ".dylib")
+target_link_options(NppMCP PRIVATE "-Wl,-current_version,${PROJECT_VERSION}")
+
+# Dylib + toolbar icons. The host resolves a plugin's toolbar icon by probing
+# the plugin dir (and its resources/ subdir) for toolbar.png / toolbar_dark.png,
+# so these two files are all that's needed for a light/dark toolbar button.
+set(PLUGIN_INSTALL_DIR "$ENV{HOME}/Library/Application Support/Nextpad++/plugins/NppMCP")
+install(TARGETS NppMCP DESTINATION "${PLUGIN_INSTALL_DIR}")
+install(FILES "${CMAKE_SOURCE_DIR}/resources/toolbar.png"
+              "${CMAKE_SOURCE_DIR}/resources/toolbar_dark.png"
+        DESTINATION "${PLUGIN_INSTALL_DIR}")
