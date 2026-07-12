@@ -160,6 +160,14 @@ extern NppData nppData;
     [self syncMenuChecks];
 }
 
+// The host closed the panel via its PanelFrame X (routed through the panel's
+// -panelWillClose). Reflect it so the menu check clears and the next menu
+// toggle reopens rather than trying to hide an already-hidden panel.
+- (void)panelDidClose {
+    _panelVisible = NO;
+    [self syncMenuChecks];
+}
+
 - (void)cmdToggleServer      { [self setServerEnabled:![self serverRunning]]; }
 - (void)cmdCopyClaudeCodeSetup {
     NSPasteboard *pb = [NSPasteboard generalPasteboard];

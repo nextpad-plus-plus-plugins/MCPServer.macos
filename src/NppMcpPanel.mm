@@ -178,6 +178,13 @@
 - (void)onCopyCursor:(id)s  { [self copySnippet:@"cursor"  name:@"Cursor / VS Code"]; }
 - (void)onCopyDesktop:(id)s { [self copySnippet:@"desktop" name:@"Claude Desktop"]; }
 
+// Informal host protocol: -panelWillClose is invoked whenever the host hides
+// this panel — including a click on the PanelFrame X. Tell the controller so it
+// clears the "Show MCP Server Panel" menu check.
+- (void)panelWillClose {
+    [_c panelDidClose];
+}
+
 // ── state sync ──────────────────────────────────────────────────────────────
 - (void)refreshFromController {
     if (!_c) return;

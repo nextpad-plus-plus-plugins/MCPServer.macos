@@ -32,6 +32,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)cmdAbout;
 
 // ── panel → controller actions ──
+- (void)panelDidClose;                    // panel closed via its X — clear check
 - (void)setServerEnabled:(BOOL)enabled;   // start/stop + persist
 - (BOOL)serverRunning;
 - (int)serverPort;
