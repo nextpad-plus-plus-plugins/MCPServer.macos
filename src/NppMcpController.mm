@@ -2,6 +2,7 @@
 
 #import "NppMcpController.h"
 #import "NppMcpPanel.h"
+#import "NppMcpApi.h"          // inter-plugin status query (Parakeet nudge flow)
 #include "Scintilla.h"
 #include <CommonCrypto/CommonDigest.h>   // content_sha256 (optimistic concurrency)
 
@@ -105,7 +106,43 @@ static const int kIdmFileClose = 41003;
 }
 
 - (intptr_t)messageProc:(uint32_t)msg wParam:(uintptr_t)wParam lParam:(intptr_t)lParam {
-    return 0;   // no inter-plugin messages in Phase 1
+    // Inter-plugin API (NppMcpApi.h): a peer (Parakeet) asks for our live
+    // endpoint/token/scope state so it can wire up an AI client and nudge it.
+    // Return 1 when we recognized + handled the message (proves we're loaded);
+    // 0 otherwise. The host delivers this via NPPM_MSGTOPLUGIN with lParam =
+    // CommunicationInfo*.
+    if (msg != NPPM_MSGTOPLUGIN || !lParam) return 0;
+    struct CommunicationInfo *ci = (struct CommunicationInfo *)lParam;
+
+    switch (ci->internalMsg) {
+        case kNppMcpQueryStatus: {
+            NppMcpStatus *st = (NppMcpStatus *)ci->info;
+            if (!st) return 0;
+            st->abiVersion    = NPPMCP_ABI_VERSION;
+            st->running       = [self serverRunning] ? 1 : 0;
+            st->port          = [self serverPort];
+            st->createGranted = _cfgAllowCreate ? 1 : 0;
+            st->editGranted   = _cfgAllowEdit   ? 1 : 0;
+            st->filesGranted  = _cfgAllowFiles  ? 1 : 0;
+            snprintf(st->endpoint, sizeof st->endpoint,
+                     "http://127.0.0.1:%d/mcp", [self serverPort]);
+            strlcpy(st->token, _cfgToken.UTF8String ?: "", sizeof st->token);
+            return 1;
+        }
+        case kNppMcpStartServer: {
+            // Start listening + surface the panel so the action is visible (not
+            // sneaky). Scope-granting stays manual. Runs on main (touches UI).
+            void (^work)(void) = ^{
+                if (![self serverRunning]) [self setServerEnabled:YES];
+                if (!self->_panelVisible)  [self cmdToggleShowPanel];
+                [self mcpLog:@"▶ Server started at a peer plugin's request (Parakeet)"];
+            };
+            if ([NSThread isMainThread]) work();
+            else dispatch_sync(dispatch_get_main_queue(), work);
+            return [self serverRunning] ? 1 : 0;
+        }
+    }
+    return 0;
 }
 
 // ── config ──────────────────────────────────────────────────────────────────
