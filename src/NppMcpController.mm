@@ -3,9 +3,15 @@
 #import "NppMcpController.h"
 #import "NppMcpPanel.h"
 #include "Scintilla.h"
+#include <CommonCrypto/CommonDigest.h>   // content_sha256 (optimistic concurrency)
 
 // The global the SendMessage(...) compat macro binds to (declared in PluginEntry.mm).
 extern NppData nppData;
+
+// IDM_* menu commands the host's NPPM_MENUCOMMAND supports (async — see the
+// two-phase tool pattern in mcpCallTool below).
+static const int kIdmFileNew   = 41001;
+static const int kIdmFileClose = 41003;
 
 @implementation NppMcpController {
     NppData        _npp;
@@ -24,7 +30,10 @@ extern NppData nppData;
     int            _cfgPort;
     NSString      *_cfgToken;
     BOOL           _cfgAutoStart;
-    BOOL           _cfgReadOnly;
+    // Phase 2 write scopes — all default OFF (read-only server by default).
+    BOOL           _cfgAllowCreate;   // create_document
+    BOOL           _cfgAllowEdit;     // buffer-editing tools
+    BOOL           _cfgAllowFiles;    // open/save/close/activate/reload
 }
 
 + (instancetype)shared {
@@ -39,7 +48,9 @@ extern NppData nppData;
         _cfgPort = 52700;
         _cfgToken = @"";
         _cfgAutoStart = NO;
-        _cfgReadOnly = YES;
+        _cfgAllowCreate = NO;
+        _cfgAllowEdit   = NO;
+        _cfgAllowFiles  = NO;
         _server = [[NppMcpServer alloc] init];
         _server.host = self;
     }
@@ -117,15 +128,22 @@ extern NppData nppData;
         if ([k isEqualToString:@"port"])      _cfgPort = MAX(1, MIN(65535, v.intValue));
         else if ([k isEqualToString:@"token"])     _cfgToken = v;
         else if ([k isEqualToString:@"autostart"]) _cfgAutoStart = v.intValue != 0;
-        else if ([k isEqualToString:@"readonly"])  _cfgReadOnly = v.intValue != 0;
+        // Phase-1 configs had a single "readonly" key; Phase 1 shipped no write
+        // tools, so it granted nothing — ignored on load. The three Phase-2
+        // scopes below replace it and default OFF.
+        else if ([k isEqualToString:@"allowcreate"]) _cfgAllowCreate = v.intValue != 0;
+        else if ([k isEqualToString:@"allowedit"])   _cfgAllowEdit   = v.intValue != 0;
+        else if ([k isEqualToString:@"allowfiles"])  _cfgAllowFiles  = v.intValue != 0;
     }
     if (_cfgToken.length == 0) { _cfgToken = [self generateToken]; [self saveConfig]; }
 }
 
 - (void)saveConfig {
     NSString *text = [NSString stringWithFormat:
-        @"# Nextpad++ MCP Server config\nport=%d\ntoken=%@\nautostart=%d\nreadonly=%d\n",
-        _cfgPort, _cfgToken, _cfgAutoStart ? 1 : 0, _cfgReadOnly ? 1 : 0];
+        @"# Nextpad++ MCP Server config\nport=%d\ntoken=%@\nautostart=%d\n"
+        @"allowcreate=%d\nallowedit=%d\nallowfiles=%d\n",
+        _cfgPort, _cfgToken, _cfgAutoStart ? 1 : 0,
+        _cfgAllowCreate ? 1 : 0, _cfgAllowEdit ? 1 : 0, _cfgAllowFiles ? 1 : 0];
     NSString *path = [self configPath];
     [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     // Tighten perms — the token is a credential (best-effort).
@@ -180,9 +198,11 @@ extern NppData nppData;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSAlert *a = [[NSAlert alloc] init];
         a.messageText = @"Nextpad++ MCP Server";
-        a.informativeText = @"Exposes the live editor (active document, selection, open files, "
-                            @"in-document search) to AI agents over the Model Context Protocol.\n\n"
-                            @"Local only (127.0.0.1), Bearer-token authenticated. Phase 1 — read-only.\n\n"
+        a.informativeText = @"Exposes the live editor to AI agents over the Model Context Protocol: "
+                            @"documents, selection, search — and, when you grant it, editing.\n\n"
+                            @"Local only (127.0.0.1), Bearer-token authenticated. Read-only by default; "
+                            @"write access is split into three separate grants (create tabs / edit "
+                            @"buffers / file operations) in the panel.\n\n"
                             @"Open the MCP Server panel to start it and copy a client setup snippet.";
         [a addButtonWithTitle:@"OK"];
         [a runModal];
@@ -224,8 +244,22 @@ extern NppData nppData;
     [self mcpLog:@"↻ New auth token generated — update your client config"];
     [_panel refreshFromController];
 }
-- (BOOL)isReadOnly     { return _cfgReadOnly; }
-- (void)setReadOnly:(BOOL)ro { _cfgReadOnly = ro; [self saveConfig]; }
+- (BOOL)isReadOnly     { return !(_cfgAllowCreate || _cfgAllowEdit || _cfgAllowFiles); }
+- (BOOL)allowCreate    { return _cfgAllowCreate; }
+- (BOOL)allowEdit      { return _cfgAllowEdit; }
+- (BOOL)allowFiles     { return _cfgAllowFiles; }
+- (void)_logScopes {
+    // Clients may cache tools/list per session — surface that in the log so a
+    // "missing tool" report has an obvious answer.
+    [self mcpLog:[NSString stringWithFormat:
+        @"✎ Write access: create-tabs=%@ edit-buffers=%@ files-tabs=%@ "
+        @"(clients that cache the tool list may need to reconnect)",
+        _cfgAllowCreate ? @"ON" : @"off", _cfgAllowEdit ? @"ON" : @"off",
+        _cfgAllowFiles ? @"ON" : @"off"]];
+}
+- (void)setAllowCreate:(BOOL)v { _cfgAllowCreate = v; [self saveConfig]; [self _logScopes]; }
+- (void)setAllowEdit:(BOOL)v   { _cfgAllowEdit   = v; [self saveConfig]; [self _logScopes]; }
+- (void)setAllowFiles:(BOOL)v  { _cfgAllowFiles  = v; [self saveConfig]; [self _logScopes]; }
 - (BOOL)autoStart      { return _cfgAutoStart; }
 - (void)setAutoStart:(BOOL)a { _cfgAutoStart = a; [self saveConfig]; }
 
@@ -255,7 +289,7 @@ extern NppData nppData;
 // NppMcpToolHost — called from the server's background queue
 // ═══════════════════════════════════════════════════════════════════════════
 - (NSString *)mcpAuthToken { return _cfgToken; }
-- (BOOL)mcpReadOnly        { return _cfgReadOnly; }
+- (BOOL)mcpReadOnly        { return [self isReadOnly]; }   // derived: no write scope granted
 
 - (void)mcpLog:(NSString *)line {
     dispatch_async(dispatch_get_main_queue(), ^{ [self->_panel appendLog:line]; });
@@ -263,35 +297,109 @@ extern NppData nppData;
 
 - (NSArray<NSDictionary *> *)mcpToolDefinitions { return [self toolDefinitions]; }
 
+// Scope required per tool. Missing key = read (always allowed).
+- (NSString *)scopeForTool:(NSString *)name {
+    static NSDictionary<NSString *, NSString *> *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            @"create_document":   @"create",
+            @"replace_selection": @"edit",
+            @"insert_at_caret":   @"edit",
+            @"apply_text_edits":  @"edit",
+            @"set_selection":     @"edit",
+            @"set_language":      @"edit",
+            @"open_file":         @"files",
+            @"activate_document": @"files",
+            @"save_document":     @"files",
+            @"save_all":          @"files",
+            @"close_document":    @"files",
+            @"reload_document":   @"files",
+        };
+    });
+    return map[name];
+}
+- (BOOL)scopeGranted:(NSString *)scope {
+    if (!scope) return YES;
+    if ([scope isEqualToString:@"create"]) return _cfgAllowCreate;
+    if ([scope isEqualToString:@"edit"])   return _cfgAllowEdit;
+    if ([scope isEqualToString:@"files"])  return _cfgAllowFiles;
+    return NO;
+}
+
 - (NSString *)mcpCallTool:(NSString *)name arguments:(NSDictionary *)arguments isError:(BOOL *)isError {
+    // Scope enforcement lives HERE (not only in tools/list): a client that
+    // caches an old tool list — or guesses a name — still gets refused.
+    NSString *scope = [self scopeForTool:name];
+    if (![self scopeGranted:scope]) {
+        if (isError) *isError = YES;
+        return [self jsonString:@{ @"error": [NSString stringWithFormat:
+            @"Tool '%@' requires the '%@' write scope, which is not granted. "
+            @"The user can grant it in the MCP Server panel in Nextpad++.", name, scope] }];
+    }
+
+    // Two-phase tools wrap an ASYNC host menu command (NPPM_MENUCOMMAND
+    // dispatch_asyncs to the main queue). One dispatch_sync can't see the
+    // result, but two can: hop 1 issues the command (enqueuing the host's
+    // async block behind it), hop 2 runs after that block by main-queue FIFO
+    // order — so the effect is visible. Requires being OFF the main thread
+    // (the server's socket queue always is; guarded anyway).
+    BOOL twoPhase = [name isEqualToString:@"create_document"]
+                 || [name isEqualToString:@"open_file"]
+                 || [name isEqualToString:@"close_document"];
+    if (twoPhase && [NSThread isMainThread]) {
+        if (isError) *isError = YES;
+        return [self jsonString:@{ @"error": @"internal: two-phase tool called on main thread" }];
+    }
+
     __block NSString *out = nil;
     __block BOOL err = NO;
-    void (^work)(void) = ^{ out = [self runTool:name args:arguments isError:&err]; };
-    if ([NSThread isMainThread]) work();
-    else dispatch_sync(dispatch_get_main_queue(), work);
+    if (twoPhase) {
+        if ([name isEqualToString:@"create_document"])
+            out = [self toolCreateDocumentTwoPhase:arguments isError:&err];
+        else if ([name isEqualToString:@"open_file"])
+            out = [self toolOpenFileTwoPhase:arguments isError:&err];
+        else
+            out = [self toolCloseDocumentTwoPhase:arguments isError:&err];
+    } else {
+        void (^work)(void) = ^{ out = [self runTool:name args:arguments isError:&err]; };
+        if ([NSThread isMainThread]) work();
+        else dispatch_sync(dispatch_get_main_queue(), work);
+    }
     if (isError) *isError = err;
     return out ?: @"{}";
 }
 
 // ── tool catalog (JSON-schema for tools/list) ───────────────────────────────
+// Read tools are always listed; write tools appear only when their scope is
+// granted (and tools/call re-checks regardless — see mcpCallTool).
 - (NSArray<NSDictionary *> *)toolDefinitions {
     NSDictionary *emptyObj = @{ @"type": @"object", @"properties": @{} };
-    return @[
+    NSDictionary *bufferIdProp =
+        @{ @"type": @"string",
+           @"description": @"buffer id from list_open_documents/get_active_document "
+                           @"(hex string). Omit for the active document. Addressing a "
+                           @"non-active buffer activates its tab (visible to the user)." };
+
+    NSMutableArray *tools = [@[
       @{ @"name": @"get_status",
-         @"description": @"Server, host, and plugin status (version, port, read-only mode, tool count).",
+         @"description": @"Server, host, and plugin status (version, port, granted write scopes, tool count).",
          @"inputSchema": emptyObj },
       @{ @"name": @"get_active_document",
          @"description": @"Metadata for the document the user is currently editing: path (or untitled), "
                          @"buffer id, language, EOL, dirty flag, length, line count, caret line/column, "
-                         @"and the current selection range.",
+                         @"the current selection range, and content_sha256 (pass it to apply_text_edits).",
          @"inputSchema": emptyObj },
       @{ @"name": @"get_selection",
          @"description": @"The text currently selected in the active document (empty if nothing is selected).",
          @"inputSchema": emptyObj },
       @{ @"name": @"get_text",
-         @"description": @"The LIVE text of the active document, including unsaved edits. Optionally limit to "
-                         @"a 1-based inclusive line range.",
+         @"description": @"The LIVE text of a document, including unsaved edits. Defaults to the active "
+                         @"document; pass buffer_id for another tab. Optionally limit to a 1-based "
+                         @"inclusive line range. Returns content_sha256 of the WHOLE document "
+                         @"(pass it to apply_text_edits for conflict detection).",
          @"inputSchema": @{ @"type": @"object", @"properties": @{
+             @"buffer_id":  bufferIdProp,
              @"start_line": @{ @"type": @"integer", @"description": @"1-based first line (optional)" },
              @"end_line":   @{ @"type": @"integer", @"description": @"1-based last line, inclusive (optional)" } } } },
       @{ @"name": @"get_caret_context",
@@ -300,8 +408,8 @@ extern NppData nppData;
              @"lines_before": @{ @"type": @"integer", @"description": @"lines above caret (default 20)" },
              @"lines_after":  @{ @"type": @"integer", @"description": @"lines below caret (default 20)" } } } },
       @{ @"name": @"list_open_documents",
-         @"description": @"The open, SAVED files across both editor views, with which one is active. "
-                         @"(Untitled tabs aren't listed in this phase — use get_active_document for the current one.)",
+         @"description": @"Every open tab in both editor views — saved files AND untitled scratch tabs — "
+                         @"with buffer ids, view/tab position, language, and which one is active.",
          @"inputSchema": emptyObj },
       @{ @"name": @"find_in_document",
          @"description": @"Search the active document and return each match's line, column and line text.",
@@ -313,7 +421,109 @@ extern NppData nppData;
                  @"whole_word": @{ @"type": @"boolean" },
                  @"max_results":@{ @"type": @"integer", @"description": @"cap (default 200)" } },
              @"required": @[ @"query" ] } },
-    ];
+    ] mutableCopy];
+
+    if (_cfgAllowCreate) {
+        [tools addObject:
+          @{ @"name": @"create_document",
+             @"description": @"Open a NEW tab, optionally pre-filled with text and a syntax language. "
+                             @"Cannot touch existing documents. Use this to present results (reports, "
+                             @"summaries, converted text) to the user inside the editor.",
+             @"inputSchema": @{ @"type": @"object", @"properties": @{
+                 @"text":     @{ @"type": @"string", @"description": @"initial content (optional)" },
+                 @"language": @{ @"type": @"string",
+                                 @"description": @"syntax language name, e.g. python, cpp, json, xml, "
+                                                 @"yaml, markdown (optional; best-effort)" } } } }];
+    }
+    if (_cfgAllowEdit) {
+        [tools addObjectsFromArray:@[
+          @{ @"name": @"replace_selection",
+             @"description": @"Replace the current selection in the active document with text "
+                             @"(inserts at the caret when nothing is selected). One undo step.",
+             @"inputSchema": @{ @"type": @"object",
+                 @"properties": @{ @"text": @{ @"type": @"string" } },
+                 @"required": @[ @"text" ] } },
+          @{ @"name": @"insert_at_caret",
+             @"description": @"Insert text at the caret position in the active document (unlike "
+                             @"replace_selection, selected text is not removed). Caret moves to the "
+                             @"end of the inserted text. One undo step.",
+             @"inputSchema": @{ @"type": @"object",
+                 @"properties": @{ @"text": @{ @"type": @"string" } },
+                 @"required": @[ @"text" ] } },
+          @{ @"name": @"apply_text_edits",
+             @"description": @"Apply multiple line-range edits to a document as ONE undo step. "
+                             @"Each edit replaces the 1-based inclusive line range [start_line, end_line] "
+                             @"(including its trailing newline — replacement text should normally end "
+                             @"with \\n). end_line = start_line - 1 means INSERT before start_line "
+                             @"(start_line = line_count + 1 appends at end of file). Ranges must not "
+                             @"overlap. Strongly recommended: pass expected_sha256 from a fresh "
+                             @"get_text — the edit is refused if the buffer changed since (so you "
+                             @"never clobber the user's typing).",
+             @"inputSchema": @{ @"type": @"object",
+                 @"properties": @{
+                     @"buffer_id": bufferIdProp,
+                     @"expected_sha256": @{ @"type": @"string",
+                         @"description": @"content_sha256 from get_text/get_active_document" },
+                     @"edits": @{ @"type": @"array", @"items": @{ @"type": @"object",
+                         @"properties": @{
+                             @"start_line": @{ @"type": @"integer" },
+                             @"end_line":   @{ @"type": @"integer" },
+                             @"text":       @{ @"type": @"string" } },
+                         @"required": @[ @"start_line", @"end_line", @"text" ] } } },
+                 @"required": @[ @"edits" ] } },
+          @{ @"name": @"set_selection",
+             @"description": @"Select a range (or just move the caret) in the active document and "
+                             @"scroll it into view. 1-based lines/columns; omit end_* to place the "
+                             @"caret. Use it to SHOW the user what you're talking about.",
+             @"inputSchema": @{ @"type": @"object",
+                 @"properties": @{
+                     @"start_line":   @{ @"type": @"integer" },
+                     @"start_column": @{ @"type": @"integer", @"description": @"default 1" },
+                     @"end_line":     @{ @"type": @"integer" },
+                     @"end_column":   @{ @"type": @"integer" } },
+                 @"required": @[ @"start_line" ] } },
+          @{ @"name": @"set_language",
+             @"description": @"Set the syntax language of the active document (e.g. python, cpp, json).",
+             @"inputSchema": @{ @"type": @"object",
+                 @"properties": @{ @"language": @{ @"type": @"string" } },
+                 @"required": @[ @"language" ] } },
+        ]];
+    }
+    if (_cfgAllowFiles) {
+        [tools addObjectsFromArray:@[
+          @{ @"name": @"open_file",
+             @"description": @"Open a file from disk in a new tab (or focus its tab if already open).",
+             @"inputSchema": @{ @"type": @"object",
+                 @"properties": @{ @"path": @{ @"type": @"string", @"description": @"absolute path" } },
+                 @"required": @[ @"path" ] } },
+          @{ @"name": @"activate_document",
+             @"description": @"Bring a tab to the front, by buffer_id or by file path.",
+             @"inputSchema": @{ @"type": @"object", @"properties": @{
+                 @"buffer_id": bufferIdProp,
+                 @"path":      @{ @"type": @"string", @"description": @"absolute path of an open file" } } } },
+          @{ @"name": @"save_document",
+             @"description": @"Save a document to disk (active one, or by buffer_id). Untitled documents "
+                             @"can't be saved this way — that needs the user's Save As dialog.",
+             @"inputSchema": @{ @"type": @"object", @"properties": @{ @"buffer_id": bufferIdProp } } },
+          @{ @"name": @"save_all",
+             @"description": @"Save every modified NAMED document. Untitled documents are skipped "
+                             @"(saving those needs the user's own Save As dialog).",
+             @"inputSchema": emptyObj },
+          @{ @"name": @"close_document",
+             @"description": @"Close a tab (active one, or by buffer_id). Refuses a document with unsaved "
+                             @"changes unless discard is true. Pinned tabs can't be closed.",
+             @"inputSchema": @{ @"type": @"object", @"properties": @{
+                 @"buffer_id": bufferIdProp,
+                 @"discard":   @{ @"type": @"boolean",
+                                  @"description": @"true = close even with unsaved changes (loses them)" } } } },
+          @{ @"name": @"reload_document",
+             @"description": @"Reload an open file from disk, discarding unsaved changes (by path or buffer_id).",
+             @"inputSchema": @{ @"type": @"object", @"properties": @{
+                 @"path":      @{ @"type": @"string" },
+                 @"buffer_id": bufferIdProp } } },
+        ]];
+    }
+    return tools;
 }
 
 // ── tool dispatch (runs on the MAIN thread) ─────────────────────────────────
@@ -332,7 +542,115 @@ extern NppData nppData;
     if ([name isEqualToString:@"get_caret_context"])    return [self toolCaretContext:a isError:err];
     if ([name isEqualToString:@"list_open_documents"])  return [self toolListOpenDocuments:err];
     if ([name isEqualToString:@"find_in_document"])      return [self toolFind:a isError:err];
+    // Phase 2 write tools (single-phase; scope already checked in mcpCallTool).
+    if ([name isEqualToString:@"replace_selection"])    return [self toolReplaceSelection:a isError:err];
+    if ([name isEqualToString:@"insert_at_caret"])      return [self toolInsertAtCaret:a isError:err];
+    if ([name isEqualToString:@"apply_text_edits"])     return [self toolApplyTextEdits:a isError:err];
+    if ([name isEqualToString:@"set_selection"])        return [self toolSetSelection:a isError:err];
+    if ([name isEqualToString:@"set_language"])         return [self toolSetLanguage:a isError:err];
+    if ([name isEqualToString:@"activate_document"])    return [self toolActivateDocument:a isError:err];
+    if ([name isEqualToString:@"save_document"])        return [self toolSaveDocument:a isError:err];
+    if ([name isEqualToString:@"save_all"])             return [self toolSaveAll:a isError:err];
+    if ([name isEqualToString:@"reload_document"])      return [self toolReloadDocument:a isError:err];
     return [self errText:[NSString stringWithFormat:@"Unknown tool: %@", name] isError:err];
+}
+
+// ── Phase-2 shared helpers (main thread unless noted) ───────────────────────
+
+static NSString *nppSha256Hex(const void *bytes, size_t len) {
+    unsigned char d[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(bytes ?: (const void *)"", (CC_LONG)len, d);
+    NSMutableString *s = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [s appendFormat:@"%02x", d[i]];
+    return s;
+}
+
+// sha256 of the WHOLE document — the optimistic-concurrency anchor.
+- (NSString *)docSha256:(NppHandle)h {
+    intptr_t len = [self sci:h m:SCI_GETLENGTH w:0 l:0];
+    const char *p = (const char *)[self sci:h m:SCI_GETCHARACTERPOINTER w:0 l:0];
+    if (!p) return @"";
+    return nppSha256Hex(p, (size_t)len);
+}
+
+// Parse the "0x…" buffer-id string our own tools emit. 0 = missing/garbage.
+static intptr_t nppParseBufferId(id v) {
+    if (![v isKindOfClass:[NSString class]]) return 0;
+    const char *s = [(NSString *)v UTF8String];
+    if (!s) return 0;
+    return (intptr_t)strtoull(s, NULL, 0);   // accepts 0x-prefixed and decimal
+}
+
+// Make `bufId` the active document (activate-first addressing; visible by
+// design). Returns NO for an unknown id. No-op when already active.
+- (BOOL)activateBufferId:(intptr_t)bufId {
+    if (!bufId) return NO;
+    if ([self npp:NPPM_GETCURRENTBUFFERID w:0 l:0] == bufId) return YES;
+    intptr_t pos = [self npp:NPPM_GETPOSFROMBUFFERID w:(uintptr_t)bufId l:0];
+    if (pos < 0) return NO;
+    int view      = (int)((pos >> 30) & 0x3);
+    intptr_t idx  = pos & 0x3FFFFFFF;
+    [self npp:NPPM_ACTIVATEDOC w:(uintptr_t)view l:idx];
+    return [self npp:NPPM_GETCURRENTBUFFERID w:0 l:0] == bufId;
+}
+
+// Optional buffer_id argument → activate it (or stay on the active document).
+// Returns NO + fills *errOut when the id is stale/unknown.
+- (BOOL)selectTargetBuffer:(NSDictionary *)a error:(NSString **)errOut {
+    id bid = a[@"buffer_id"];
+    if (!bid) return YES;
+    intptr_t bufId = nppParseBufferId(bid);
+    if (!bufId || ![self activateBufferId:bufId]) {
+        if (errOut) *errOut = @"Unknown buffer_id (stale? call list_open_documents again)";
+        return NO;
+    }
+    return YES;
+}
+
+// Normalize replacement-text line endings to the target document's EOL mode —
+// agents habitually send \n; the document may be CRLF/CR.
+- (NSString *)normalizeEOLs:(NSString *)text forSci:(NppHandle)h {
+    if (!text.length) return text ?: @"";
+    NSString *eol = [self eolName:[self sci:h m:SCI_GETEOLMODE w:0 l:0]];
+    NSString *sep = [eol isEqualToString:@"CRLF"] ? @"\r\n"
+                  : [eol isEqualToString:@"CR"]   ? @"\r" : @"\n";
+    NSString *unified = [text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+    unified = [unified stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    return [sep isEqualToString:@"\n"] ? unified
+        : [unified stringByReplacingOccurrencesOfString:@"\n" withString:sep];
+}
+
+// Canonical language name → Windows NPP LangType id, for set_language /
+// create_document. Values are the frozen Windows constants (the same table
+// the host uses for NPPM_GETBUFFERLANGTYPE); unknown names are refused and
+// UDL names (markdown, …) resolve host-side via NPPM_SETBUFFERLANGTYPE? No —
+// L_USER can't be set by id, so UDLs aren't settable through this tool.
+static NSDictionary<NSString *, NSNumber *> *nppLangNameToType(void) {
+    static NSDictionary<NSString *, NSNumber *> *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{ @"php": @1, @"c": @2, @"cpp": @3, @"cs": @4, @"objc": @5,
+                 @"java": @6, @"rc": @7, @"html": @8, @"xml": @9, @"makefile": @10,
+                 @"pascal": @11, @"batch": @12, @"ini": @13, @"asp": @16, @"sql": @17,
+                 @"vb": @18, @"css": @20, @"perl": @21, @"python": @22, @"lua": @23,
+                 @"tex": @24, @"fortran": @25, @"bash": @26, @"actionscript": @27,
+                 @"nsis": @28, @"tcl": @29, @"lisp": @30, @"scheme": @31, @"asm": @32,
+                 @"diff": @33, @"props": @34, @"postscript": @35, @"ruby": @36,
+                 @"smalltalk": @37, @"vhdl": @38, @"kix": @39, @"autoit": @40,
+                 @"caml": @41, @"ada": @42, @"verilog": @43, @"matlab": @44,
+                 @"haskell": @45, @"inno": @46, @"cmake": @48, @"yaml": @49,
+                 @"cobol": @50, @"d": @52, @"powershell": @53, @"r": @54,
+                 @"coffeescript": @56, @"json": @57, @"javascript": @58,
+                 @"fortran77": @59, @"baanc": @60, @"swift": @64, @"avs": @66,
+                 @"blitzbasic": @67, @"purebasic": @68, @"freebasic": @69,
+                 @"csound": @70, @"erlang": @71, @"escript": @72, @"forth": @73,
+                 @"latex": @74, @"nim": @76, @"nncrontab": @77, @"oscript": @78,
+                 @"registry": @80, @"rust": @81, @"spice": @82, @"visualprolog": @84,
+                 @"typescript": @85, @"mssql": @87, @"gdscript": @88,
+                 @"hollywood": @89, @"go": @90, @"raku": @91, @"toml": @92,
+                 @"sas": @93 };
+    });
+    return map;
 }
 
 // Read a UTF-8 byte range [start,end) from a Scintilla view via its character pointer.
@@ -357,10 +675,14 @@ extern NppData nppData;
     intptr_t v = [self npp:NPPM_GETNPPVERSION w:0 l:0];
     return [self jsonString:@{
         @"server": @{ @"running": @([self serverRunning]), @"port": @([self serverPort]),
-                      @"bind": @"127.0.0.1", @"auth": @"bearer-token", @"read_only": @(_cfgReadOnly) },
+                      @"bind": @"127.0.0.1", @"auth": @"bearer-token",
+                      @"read_only": @([self isReadOnly]),
+                      @"write_scopes": @{ @"create": @(_cfgAllowCreate),
+                                          @"edit":   @(_cfgAllowEdit),
+                                          @"files":  @(_cfgAllowFiles) } },
         @"host":   @{ @"app": @"Nextpad++", @"version": ver,
                       @"npp_api_compat": [NSString stringWithFormat:@"%ld.%ld", (long)(v >> 16), (long)(v & 0xFFFF)] },
-        @"plugin": @{ @"name": @"nextpad-mcp", @"version": @"1.0.0", @"phase": @1 },
+        @"plugin": @{ @"name": @"nextpad-mcp", @"version": @"1.1.0", @"phase": @2 },
         @"tool_count": @([self toolDefinitions].count)
     }];
 }
@@ -395,6 +717,7 @@ extern NppData nppData;
         @"is_dirty": @([self sci:h m:SCI_GETMODIFY w:0 l:0] != 0),
         @"length_bytes": @([self sci:h m:SCI_GETLENGTH w:0 l:0]),
         @"line_count": @([self sci:h m:SCI_GETLINECOUNT w:0 l:0]),
+        @"content_sha256": [self docSha256:h],
         @"caret": @{ @"line": @(line + 1), @"column": @(col + 1), @"position": @(caret) },
         @"selection": @{ @"start": @(selS), @"end": @(selE),
                          @"length_bytes": @(selE - selS), @"is_empty": @(selS == selE) }
@@ -415,6 +738,10 @@ extern NppData nppData;
 }
 
 - (NSString *)toolGetText:(NSDictionary *)a isError:(BOOL *)err {
+    // Optional buffer_id → activate-first addressing (visible; the honest v1
+    // policy for reading non-active tabs).
+    NSString *selErr = nil;
+    if (![self selectTargetBuffer:a error:&selErr]) return [self errText:selErr isError:err];
     NppHandle h = [self curSci];
     if (!h) return [self errText:@"No active editor" isError:err];
     intptr_t lineCount = [self sci:h m:SCI_GETLINECOUNT w:0 l:0];
@@ -437,10 +764,13 @@ extern NppData nppData;
 
     NSString *text = [self editorTextFrom:startByte to:endByte onSci:h];
     NSMutableDictionary *r = [@{
+        @"buffer_id": [NSString stringWithFormat:@"0x%lx",
+                       (unsigned long)[self npp:NPPM_GETCURRENTBUFFERID w:0 l:0]],
         @"line_count": @(lineCount),
         @"start_line": @(sl || el ? [self sci:h m:SCI_LINEFROMPOSITION w:(uintptr_t)startByte l:0] + 1 : 1),
         @"returned_bytes": @(text.length ? (endByte - startByte) : 0),
         @"truncated": @(truncated),
+        @"content_sha256": [self docSha256:h],   // whole document, not the slice
         @"text": text
     } mutableCopy];
     return [self jsonString:r];
@@ -468,31 +798,46 @@ extern NppData nppData;
 }
 
 - (NSString *)toolListOpenDocuments:(BOOL *)err {
-    intptr_t n = [self npp:NPPM_GETNBOPENFILES w:0 l:ALL_OPEN_FILES];
-    NSMutableArray *files = [NSMutableArray array];
-    if (n > 0) {
-        char **arr = (char **)calloc((size_t)n, sizeof(char *));
-        for (intptr_t i = 0; i < n; i++) arr[i] = (char *)calloc(2048, 1);
-        intptr_t written = [self npp:NPPM_GETOPENFILENAMES w:(uintptr_t)arr l:(intptr_t)n];
+    // Phase 2: enumerate EVERY tab per view via NPPM_GETBUFFERIDFROMPOS —
+    // untitled scratch tabs included (the Phase-1 GETOPENFILENAMES path only
+    // saw file-backed tabs). View convention: 0 = main, 1 = combined sub.
+    intptr_t activeId = [self npp:NPPM_GETCURRENTBUFFERID w:0 l:0];
+    NSMutableArray *docs = [NSMutableArray array];
+    intptr_t total = 0;
+    for (int view = 0; view <= 1; view++) {
+        // NPPM_GETNBOPENFILES filter: 1 = primary view, 2 = secondary.
+        intptr_t n = [self npp:NPPM_GETNBOPENFILES w:0 l:(view == 0 ? PRIMARY_VIEW : SECOND_VIEW)];
+        for (intptr_t i = 0; i < n; i++) {
+            intptr_t bufId = [self npp:NPPM_GETBUFFERIDFROMPOS w:(uintptr_t)i l:view];
+            if (!bufId) continue;
+            total++;
+            char pathBuf[2048]; pathBuf[0] = 0;
+            [self npp:NPPM_GETFULLPATHFROMBUFFERID w:(uintptr_t)bufId l:(intptr_t)pathBuf];
+            BOOL untitled = pathBuf[0] == 0;
+            NSString *path = untitled ? nil : [NSString stringWithUTF8String:pathBuf];
 
-        char cur[2048]; cur[0] = 0;
-        [self npp:NPPM_GETFULLCURRENTPATH w:0 l:(intptr_t)cur];
-        NSString *active = cur[0] ? [NSString stringWithUTF8String:cur] : nil;
+            intptr_t langType = [self npp:NPPM_GETBUFFERLANGTYPE w:(uintptr_t)bufId l:0];
+            char langBuf[1024]; langBuf[0] = 0;
+            if (langType >= 0)
+                [self npp:NPPM_GETLANGUAGENAME w:(uintptr_t)langType l:(intptr_t)langBuf];
 
-        for (intptr_t i = 0; i < written; i++) {
-            if (!arr[i] || arr[i][0] == 0) continue;
-            NSString *p = [NSString stringWithUTF8String:arr[i]];
-            [files addObject:@{ @"path": p, @"filename": p.lastPathComponent,
-                                @"is_active": @(active && [active isEqualToString:p]) }];
+            [docs addObject:@{
+                @"buffer_id": [NSString stringWithFormat:@"0x%lx", (unsigned long)bufId],
+                @"path": path ?: [NSNull null],
+                @"filename": path ? path.lastPathComponent : [NSNull null],
+                @"is_untitled": @(untitled),
+                @"view": view == 0 ? @"main" : @"sub",
+                @"tab_index": @(i + 1),   // 1-based, display metadata only
+                @"language": langBuf[0] ? [NSString stringWithUTF8String:langBuf] : @"Normal text",
+                @"is_active": @(bufId == activeId),
+            }];
         }
-        for (intptr_t i = 0; i < n; i++) free(arr[i]);
-        free(arr);
     }
     return [self jsonString:@{
-        @"open_file_count_total": @(n),
-        @"named_files": files,
-        @"note": @"Untitled (unsaved 'new N') tabs are not enumerable in this phase; "
-                 @"call get_active_document for the current one."
+        @"open_document_count": @(total),
+        @"documents": docs,
+        @"note": @"Untitled tabs have no path; address them by buffer_id "
+                 @"(get_text, apply_text_edits, activate_document all accept it)."
     }];
 }
 
@@ -537,6 +882,382 @@ extern NppData nppData;
         @"query": query, @"match_count": @(matches.count), @"truncated": @(truncated),
         @"matches": matches
     }];
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Phase 2 — write tools
+// Single-phase tools run on the MAIN thread (dispatched by mcpCallTool).
+// ═══════════════════════════════════════════════════════════════════════════
+
+- (NSString *)toolReplaceSelection:(NSDictionary *)a isError:(BOOL *)err {
+    NSString *text = [a[@"text"] isKindOfClass:[NSString class]] ? a[@"text"] : nil;
+    if (!text) return [self errText:@"Missing 'text'" isError:err];
+    NppHandle h = [self curSci];
+    if (!h) return [self errText:@"No active editor" isError:err];
+    const char *utf8 = [self normalizeEOLs:text forSci:h].UTF8String;
+    [self sci:h m:SCI_REPLACESEL w:0 l:(intptr_t)utf8];   // one undo unit
+    intptr_t caret = [self sci:h m:SCI_GETCURRENTPOS w:0 l:0];
+    return [self jsonString:@{
+        @"replaced": @YES,
+        @"caret_line": @([self sci:h m:SCI_LINEFROMPOSITION w:(uintptr_t)caret l:0] + 1),
+        @"line_count": @([self sci:h m:SCI_GETLINECOUNT w:0 l:0]),
+        @"content_sha256": [self docSha256:h]
+    }];
+}
+
+- (NSString *)toolInsertAtCaret:(NSDictionary *)a isError:(BOOL *)err {
+    NSString *text = [a[@"text"] isKindOfClass:[NSString class]] ? a[@"text"] : nil;
+    if (!text) return [self errText:@"Missing 'text'" isError:err];
+    NppHandle h = [self curSci];
+    if (!h) return [self errText:@"No active editor" isError:err];
+    NSString *norm = [self normalizeEOLs:text forSci:h];
+    const char *utf8 = norm.UTF8String;
+    intptr_t pos = [self sci:h m:SCI_GETCURRENTPOS w:0 l:0];
+    [self sci:h m:SCI_INSERTTEXT w:(uintptr_t)pos l:(intptr_t)utf8];
+    [self sci:h m:SCI_GOTOPOS w:(uintptr_t)(pos + (intptr_t)strlen(utf8)) l:0];
+    return [self jsonString:@{
+        @"inserted_bytes": @((long)strlen(utf8)),
+        @"line_count": @([self sci:h m:SCI_GETLINECOUNT w:0 l:0]),
+        @"content_sha256": [self docSha256:h]
+    }];
+}
+
+- (NSString *)toolApplyTextEdits:(NSDictionary *)a isError:(BOOL *)err {
+    NSString *selErr = nil;
+    if (![self selectTargetBuffer:a error:&selErr]) return [self errText:selErr isError:err];
+    NppHandle h = [self curSci];
+    if (!h) return [self errText:@"No active editor" isError:err];
+
+    NSArray *editsIn = [a[@"edits"] isKindOfClass:[NSArray class]] ? a[@"edits"] : nil;
+    if (!editsIn.count) return [self errText:@"'edits' must be a non-empty array" isError:err];
+
+    // Optimistic concurrency: refuse when the buffer no longer matches what
+    // the agent last read — the guard that makes agent edits trustworthy.
+    NSString *expect = [a[@"expected_sha256"] isKindOfClass:[NSString class]] ? a[@"expected_sha256"] : nil;
+    if (expect.length) {
+        NSString *now = [self docSha256:h];
+        if ([now caseInsensitiveCompare:expect] != NSOrderedSame) {
+            if (err) *err = YES;
+            return [self jsonString:@{
+                @"error": @"Buffer changed since it was read (sha256 mismatch). "
+                          @"Re-read with get_text and re-apply.",
+                @"current_sha256": now }];
+        }
+    }
+
+    // Validate every edit up front — all-or-nothing, no partial application.
+    intptr_t lineCount = [self sci:h m:SCI_GETLINECOUNT w:0 l:0];
+    NSMutableArray<NSDictionary *> *edits = [NSMutableArray arrayWithCapacity:editsIn.count];
+    for (id e in editsIn) {
+        if (![e isKindOfClass:[NSDictionary class]] ||
+            ![e[@"start_line"] isKindOfClass:[NSNumber class]] ||
+            ![e[@"end_line"]   isKindOfClass:[NSNumber class]] ||
+            ![e[@"text"]       isKindOfClass:[NSString class]])
+            return [self errText:@"Each edit needs integer start_line/end_line and string text" isError:err];
+        intptr_t s  = [e[@"start_line"] integerValue];
+        intptr_t eL = [e[@"end_line"]   integerValue];
+        BOOL isInsert = (eL == s - 1);
+        if (isInsert) {
+            if (s < 1 || s > lineCount + 1)
+                return [self errText:[NSString stringWithFormat:
+                    @"Insert line %ld out of range (1..%ld)", (long)s, (long)lineCount + 1] isError:err];
+        } else {
+            if (s < 1 || eL < s || eL > lineCount)
+                return [self errText:[NSString stringWithFormat:
+                    @"Bad line range %ld..%ld (document has %ld lines; end_line = start_line - 1 "
+                    @"for inserts)", (long)s, (long)eL, (long)lineCount] isError:err];
+        }
+        [edits addObject:@{ @"s": @(s), @"e": @(eL), @"insert": @(isInsert), @"text": e[@"text"] }];
+    }
+    // Sort ascending by start (inserts before replaces at the same line so the
+    // reversed application below lands insert text ABOVE the replacement).
+    [edits sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
+        intptr_t sx = [x[@"s"] integerValue], sy = [y[@"s"] integerValue];
+        if (sx != sy) return sx < sy ? NSOrderedAscending : NSOrderedDescending;
+        BOOL ix = [x[@"insert"] boolValue], iy = [y[@"insert"] boolValue];
+        if (ix != iy) return ix ? NSOrderedAscending : NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    intptr_t prevEnd = 0;   // last line consumed by the previous edit
+    for (NSDictionary *e in edits) {
+        intptr_t s = [e[@"s"] integerValue];
+        intptr_t effEnd = [e[@"insert"] boolValue] ? s - 1 : [e[@"e"] integerValue];
+        if (s <= prevEnd)
+            return [self errText:@"Edits overlap — ranges must be disjoint" isError:err];
+        prevEnd = MAX(prevEnd, effEnd);
+    }
+
+    // Apply bottom-up inside ONE undo action: earlier line numbers stay valid,
+    // and ⌘Z reverts the whole agent edit in a single step.
+    [self sci:h m:SCI_BEGINUNDOACTION w:0 l:0];
+    for (NSDictionary *e in [[edits reverseObjectEnumerator] allObjects]) {
+        intptr_t s  = [e[@"s"] integerValue];
+        intptr_t eL = [e[@"e"] integerValue];
+        BOOL isInsert = [e[@"insert"] boolValue];
+        intptr_t curLines = [self sci:h m:SCI_GETLINECOUNT w:0 l:0];
+        intptr_t curLen   = [self sci:h m:SCI_GETLENGTH w:0 l:0];
+        intptr_t startByte, endByte;
+        if (isInsert) {
+            startByte = endByte = (s <= curLines)
+                ? [self sci:h m:SCI_POSITIONFROMLINE w:(uintptr_t)(s - 1) l:0] : curLen;
+        } else {
+            startByte = [self sci:h m:SCI_POSITIONFROMLINE w:(uintptr_t)(s - 1) l:0];
+            endByte   = (eL >= curLines) ? curLen
+                        : [self sci:h m:SCI_POSITIONFROMLINE w:(uintptr_t)eL l:0];
+        }
+        const char *utf8 = [self normalizeEOLs:e[@"text"] forSci:h].UTF8String;
+        [self sci:h m:SCI_SETTARGETSTART w:(uintptr_t)startByte l:0];
+        [self sci:h m:SCI_SETTARGETEND   w:(uintptr_t)endByte l:0];
+        [self sci:h m:SCI_REPLACETARGET  w:(uintptr_t)strlen(utf8) l:(intptr_t)utf8];
+    }
+    [self sci:h m:SCI_ENDUNDOACTION w:0 l:0];
+
+    return [self jsonString:@{
+        @"applied_edits": @(edits.count),
+        @"line_count": @([self sci:h m:SCI_GETLINECOUNT w:0 l:0]),
+        @"content_sha256": [self docSha256:h]
+    }];
+}
+
+- (NSString *)toolSetSelection:(NSDictionary *)a isError:(BOOL *)err {
+    NppHandle h = [self curSci];
+    if (!h) return [self errText:@"No active editor" isError:err];
+    if (![a[@"start_line"] isKindOfClass:[NSNumber class]])
+        return [self errText:@"Missing 'start_line'" isError:err];
+    intptr_t lineCount = [self sci:h m:SCI_GETLINECOUNT w:0 l:0];
+
+    // 1-based line/column → byte position. Column advances CHARACTERS
+    // (SCI_POSITIONRELATIVE — multibyte-safe), clamped to the line end.
+    intptr_t (^posFor)(intptr_t, intptr_t) = ^intptr_t(intptr_t line1, intptr_t col1) {
+        intptr_t line = MAX((intptr_t)1, MIN(line1, lineCount)) - 1;
+        intptr_t pos  = [self sci:h m:SCI_POSITIONFROMLINE w:(uintptr_t)line l:0];
+        intptr_t lineEnd = [self sci:h m:SCI_GETLINEENDPOSITION w:(uintptr_t)line l:0];
+        if (col1 > 1) {
+            intptr_t moved = [self sci:h m:SCI_POSITIONRELATIVE
+                                      w:(uintptr_t)pos l:(intptr_t)(col1 - 1)];
+            pos = (moved > 0) ? MIN(moved, lineEnd) : lineEnd;
+        }
+        return pos;
+    };
+    intptr_t sLine = [a[@"start_line"] integerValue];
+    intptr_t sCol  = [a[@"start_column"] isKindOfClass:[NSNumber class]] ? [a[@"start_column"] integerValue] : 1;
+    intptr_t start = posFor(sLine, sCol);
+    intptr_t end   = start;
+    if ([a[@"end_line"] isKindOfClass:[NSNumber class]]) {
+        intptr_t eCol = [a[@"end_column"] isKindOfClass:[NSNumber class]]
+                        ? [a[@"end_column"] integerValue]
+                        : ([self sci:h m:SCI_GETLINEENDPOSITION
+                                  w:(uintptr_t)(MIN([a[@"end_line"] integerValue], lineCount) - 1) l:0] + 1);
+        end = posFor([a[@"end_line"] integerValue], eCol);
+    }
+    [self sci:h m:SCI_SETSEL w:(uintptr_t)start l:end];
+    [self sci:h m:SCI_SCROLLCARET w:0 l:0];
+    return [self jsonString:@{
+        @"selection": @{ @"start": @(start), @"end": @(end) },
+        @"caret_line": @([self sci:h m:SCI_LINEFROMPOSITION w:(uintptr_t)end l:0] + 1)
+    }];
+}
+
+- (NSString *)toolSetLanguage:(NSDictionary *)a isError:(BOOL *)err {
+    NSString *lang = [[a[@"language"] isKindOfClass:[NSString class]] ? a[@"language"] : @"" lowercaseString];
+    if (!lang.length) return [self errText:@"Missing 'language'" isError:err];
+    NSNumber *lt = nppLangNameToType()[lang];
+    if (!lt) return [self errText:[NSString stringWithFormat:
+        @"Unknown language '%@' (use canonical names: python, cpp, json, xml, yaml, …)", lang] isError:err];
+    intptr_t bufId = [self npp:NPPM_GETCURRENTBUFFERID w:0 l:0];
+    if (![self npp:NPPM_SETBUFFERLANGTYPE w:(uintptr_t)bufId l:lt.intValue])
+        return [self errText:@"Host refused the language change" isError:err];
+    char langBuf[1024]; langBuf[0] = 0;
+    [self npp:NPPM_GETLANGUAGENAME w:(uintptr_t)lt.intValue l:(intptr_t)langBuf];
+    return [self jsonString:@{
+        @"language": langBuf[0] ? [NSString stringWithUTF8String:langBuf] : lang,
+        @"applied": @YES
+    }];
+}
+
+- (NSString *)toolActivateDocument:(NSDictionary *)a isError:(BOOL *)err {
+    if (a[@"buffer_id"]) {
+        NSString *selErr = nil;
+        if (![self selectTargetBuffer:a error:&selErr]) return [self errText:selErr isError:err];
+    } else if ([a[@"path"] isKindOfClass:[NSString class]] && [a[@"path"] length]) {
+        if (![self npp:NPPM_SWITCHTOFILE w:0 l:(intptr_t)[a[@"path"] UTF8String]])
+            return [self errText:@"That path is not open in any tab (use open_file to open it)" isError:err];
+    } else {
+        return [self errText:@"Pass buffer_id or path" isError:err];
+    }
+    return [self toolActiveDocument:err];
+}
+
+- (NSString *)toolSaveDocument:(NSDictionary *)a isError:(BOOL *)err {
+    NSString *selErr = nil;
+    if (![self selectTargetBuffer:a error:&selErr]) return [self errText:selErr isError:err];
+    char pathBuf[2048]; pathBuf[0] = 0;
+    [self npp:NPPM_GETFULLCURRENTPATH w:0 l:(intptr_t)pathBuf];
+    if (pathBuf[0] == 0)
+        return [self errText:@"Untitled document — saving it needs the user's Save As dialog "
+                             @"(they can do it, or you can copy the text elsewhere)" isError:err];
+    if (![self npp:NPPM_SAVECURRENTFILE w:0 l:0])
+        return [self errText:@"Save failed (write-protected path or disk error)" isError:err];
+    return [self jsonString:@{ @"saved": @YES,
+                               @"path": [NSString stringWithUTF8String:pathBuf] }];
+}
+
+- (NSString *)toolSaveAll:(NSDictionary *)a isError:(BOOL *)err {
+    (void)a; (void)err;
+    // Host-side NPPM_SAVEALLFILES saves NAMED modified files only — untitled
+    // buffers are skipped by design (no agent-triggered Save As dialog storms).
+    intptr_t any = [self npp:NPPM_SAVEALLFILES w:0 l:0];
+    return [self jsonString:@{
+        @"saved_any": @(any != 0),
+        @"note": @"Named modified files saved; untitled documents (if any) were "
+                 @"skipped — those need the user's own Save As."
+    }];
+}
+
+- (NSString *)toolReloadDocument:(NSDictionary *)a isError:(BOOL *)err {
+    NSString *path = [a[@"path"] isKindOfClass:[NSString class]] ? a[@"path"] : nil;
+    if (!path.length && a[@"buffer_id"]) {
+        intptr_t bufId = nppParseBufferId(a[@"buffer_id"]);
+        char pathBuf[2048]; pathBuf[0] = 0;
+        if (bufId) [self npp:NPPM_GETFULLPATHFROMBUFFERID w:(uintptr_t)bufId l:(intptr_t)pathBuf];
+        if (pathBuf[0]) path = [NSString stringWithUTF8String:pathBuf];
+    }
+    if (!path.length)
+        return [self errText:@"Pass path or the buffer_id of a saved document" isError:err];
+    if (![self npp:NPPM_RELOADFILE w:0 l:(intptr_t)path.UTF8String])
+        return [self errText:@"Reload failed — is that file open in a tab?" isError:err];
+    NSDictionary *extra = @{};
+    char cur[2048]; cur[0] = 0;
+    [self npp:NPPM_GETFULLCURRENTPATH w:0 l:(intptr_t)cur];
+    if (cur[0] && [path isEqualToString:[NSString stringWithUTF8String:cur]])
+        extra = @{ @"content_sha256": [self docSha256:[self curSci]] };
+    NSMutableDictionary *r = [@{ @"reloaded": @YES, @"path": path } mutableCopy];
+    [r addEntriesFromDictionary:extra];
+    return [self jsonString:r];
+}
+
+// ── two-phase tools (run on the SERVER thread; see mcpCallTool) ─────────────
+
+- (NSString *)toolCreateDocumentTwoPhase:(NSDictionary *)a isError:(BOOL *)err {
+    NSString *text = [a[@"text"] isKindOfClass:[NSString class]] ? a[@"text"] : nil;
+    NSString *lang = [([a[@"language"] isKindOfClass:[NSString class]] ? a[@"language"] : @"") lowercaseString];
+
+    __block intptr_t prevId = 0;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        prevId = [self npp:NPPM_GETCURRENTBUFFERID w:0 l:0];
+        [self npp:NPPM_MENUCOMMAND w:0 l:kIdmFileNew];   // host runs newDocument: async
+    });
+    // Main-queue FIFO: the host's async newDocument: block runs between hops.
+    __block NSString *result = nil;
+    __block BOOL failed = NO;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        intptr_t newId = [self npp:NPPM_GETCURRENTBUFFERID w:0 l:0];
+        if (!newId || newId == prevId) {
+            failed = YES;
+            result = [self jsonString:@{ @"error": @"New tab did not open" }];
+            return;
+        }
+        NppHandle h = [self curSci];
+        if (text.length) {
+            const char *utf8 = [self normalizeEOLs:text forSci:h].UTF8String;
+            [self sci:h m:SCI_ADDTEXT w:(uintptr_t)strlen(utf8) l:(intptr_t)utf8];
+        }
+        NSString *appliedLang = nil;
+        if (lang.length) {
+            NSNumber *lt = nppLangNameToType()[lang];
+            if (lt && [self npp:NPPM_SETBUFFERLANGTYPE w:(uintptr_t)newId l:lt.intValue])
+                appliedLang = lang;
+        }
+        NSMutableDictionary *r = [@{
+            @"buffer_id": [NSString stringWithFormat:@"0x%lx", (unsigned long)newId],
+            @"line_count": @([self sci:h m:SCI_GETLINECOUNT w:0 l:0]),
+            @"content_sha256": [self docSha256:h],
+        } mutableCopy];
+        if (appliedLang) r[@"language"] = appliedLang;
+        else if (lang.length) r[@"language_note"] =
+            @"Language not applied (unknown name — see set_language for canonical names).";
+        result = [self jsonString:r];
+    });
+    if (failed && err) *err = YES;
+    return result;
+}
+
+- (NSString *)toolOpenFileTwoPhase:(NSDictionary *)a isError:(BOOL *)err {
+    NSString *path = [[a[@"path"] isKindOfClass:[NSString class]] ? a[@"path"] : @"" stringByStandardizingPath];
+    if (!path.length || ![path hasPrefix:@"/"]) {
+        if (err) *err = YES;
+        return [self jsonString:@{ @"error": @"Pass an absolute file path" }];
+    }
+    BOOL isDir = NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+        if (err) *err = YES;
+        return [self jsonString:@{ @"error": [NSString stringWithFormat:
+            @"No such file: %@", path] }];
+    }
+
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        [self npp:NPPM_DOOPEN w:0 l:(intptr_t)path.UTF8String];   // host opens async
+    });
+    __block NSString *result = nil;
+    __block BOOL failed = NO;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        char cur[2048]; cur[0] = 0;
+        [self npp:NPPM_GETFULLCURRENTPATH w:0 l:(intptr_t)cur];
+        NSString *active = cur[0] ? [[NSString stringWithUTF8String:cur] stringByStandardizingPath] : @"";
+        if (![active isEqualToString:path]) {
+            failed = YES;
+            result = [self jsonString:@{ @"error": [NSString stringWithFormat:
+                @"Host did not open %@ (encoding dialog pending, or open failed)", path] }];
+            return;
+        }
+        result = [self toolActiveDocument:NULL];
+    });
+    if (failed && err) *err = YES;
+    return result;
+}
+
+- (NSString *)toolCloseDocumentTwoPhase:(NSDictionary *)a isError:(BOOL *)err {
+    BOOL discard = [a[@"discard"] isKindOfClass:[NSNumber class]] && [a[@"discard"] boolValue];
+
+    __block intptr_t targetId = 0;
+    __block NSString *earlyError = nil;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        NSString *selErr = nil;
+        if (![self selectTargetBuffer:a error:&selErr]) { earlyError = selErr; return; }
+        targetId = [self npp:NPPM_GETCURRENTBUFFERID w:0 l:0];
+        NppHandle h = [self curSci];
+        if (!h || !targetId) { earlyError = @"No active editor"; return; }
+        BOOL dirty = [self sci:h m:SCI_GETMODIFY w:0 l:0] != 0;
+        if (dirty && !discard) {
+            earlyError = @"Document has unsaved changes. Save it first (save_document) "
+                         @"or pass discard:true to close anyway (loses the changes).";
+            return;
+        }
+        // Discard: mark the buffer clean (SCN_SAVEPOINTREACHED clears the
+        // host's modified flag) so the host's close path won't prompt.
+        if (dirty) [self sci:h m:SCI_SETSAVEPOINT w:0 l:0];
+        [self npp:NPPM_MENUCOMMAND w:0 l:kIdmFileClose];   // host closes async
+    });
+    if (earlyError) {
+        if (err) *err = YES;
+        return [self jsonString:@{ @"error": earlyError }];
+    }
+    __block NSString *result = nil;
+    __block BOOL failed = NO;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        // Success = the buffer id no longer resolves in any view. (Tab counts
+        // can't be used: closing the last tab auto-opens a fresh untitled one.)
+        BOOL closed = [self npp:NPPM_GETPOSFROMBUFFERID w:(uintptr_t)targetId l:0] < 0;
+        if (!closed) {
+            failed = YES;
+            result = [self jsonString:@{ @"error":
+                @"Close was refused by the editor (pinned tab?). The tab is still open." }];
+            return;
+        }
+        result = [self jsonString:@{ @"closed": @YES }];
+    });
+    if (failed && err) *err = YES;
+    return result;
 }
 
 @end

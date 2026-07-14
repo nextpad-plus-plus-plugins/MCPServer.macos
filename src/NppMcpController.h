@@ -1,9 +1,17 @@
 // NppMcpController.h — the brains of NppMCP.
 //
 // A singleton that owns the MCP server, the dockable panel, and the config, and
-// implements the Phase-1 read-only tools against the live editor (all editor
-// access marshaled to the main thread). Also handles menu commands and host
+// implements the tool surface against the live editor (all editor access
+// marshaled to the main thread). Also handles menu commands and host
 // notifications (NPPN_READY / NPPN_SHUTDOWN).
+//
+// Phase 2 (host ≥ 1.1.0): read tools are always available; write tools are
+// split into three separately-granted scopes, all OFF by default:
+//   • create — create_document (new tabs only; can't touch existing ones)
+//   • edit   — replace_selection / insert_at_caret / apply_text_edits /
+//              set_selection / set_language (current or addressed buffer)
+//   • files  — open/activate/save/close/reload documents
+// Ungranted tools are hidden from tools/list AND refused in tools/call.
 
 #import <Foundation/Foundation.h>
 #import "NppMcpServer.h"
@@ -39,8 +47,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setServerPort:(int)port;          // persist; restarts if running
 - (NSString *)authToken;
 - (void)regenerateToken;                   // new token, persist, restart if running
-- (BOOL)isReadOnly;
-- (void)setReadOnly:(BOOL)ro;              // persist
+- (BOOL)isReadOnly;                        // derived: no write scope granted
+- (BOOL)allowCreate;                       // create_document (new tabs)
+- (void)setAllowCreate:(BOOL)v;            // persist
+- (BOOL)allowEdit;                         // buffer-editing tools
+- (void)setAllowEdit:(BOOL)v;              // persist
+- (BOOL)allowFiles;                        // open/save/close/activate/reload
+- (void)setAllowFiles:(BOOL)v;             // persist
 - (BOOL)autoStart;
 - (void)setAutoStart:(BOOL)a;              // persist
 - (NSString *)setupSnippetForClient:(NSString *)client;  // "claude" | "cursor" | "desktop"

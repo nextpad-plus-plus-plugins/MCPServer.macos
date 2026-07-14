@@ -14,7 +14,9 @@
     NSButton      *_startStopBtn;
     NSTextField   *_portField;
     NSSecureTextField *_tokenField;
-    NSButton      *_readOnlyCheck;
+    NSButton      *_allowCreateCheck;   // write scope: create new tabs
+    NSButton      *_allowEditCheck;     // write scope: edit buffers
+    NSButton      *_allowFilesCheck;    // write scope: file/tab operations
     NSButton      *_autoStartCheck;
 
     NSTextView    *_logView;
@@ -82,8 +84,12 @@
     _tokenField.selectable = YES;
     [_tokenField.widthAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
 
-    _readOnlyCheck  = [self check:@"Read-only (recommended)" action:@selector(onReadOnly:)];
-    _autoStartCheck = [self check:@"Start server when Nextpad++ launches" action:@selector(onAutoStart:)];
+    // Write scopes — read tools are always on; each write category is a
+    // separate, deliberate grant (all default OFF = read-only server).
+    _allowCreateCheck = [self check:@"Allow creating new tabs"  action:@selector(onScope:)];
+    _allowEditCheck   = [self check:@"Allow editing documents"  action:@selector(onScope:)];
+    _allowFilesCheck  = [self check:@"Allow file operations (open/save/close)" action:@selector(onScope:)];
+    _autoStartCheck   = [self check:@"Start server when Nextpad++ launches" action:@selector(onAutoStart:)];
 
     NSStackView *settings = [NSStackView stackViewWithViews:@[
         [self hrow:@[ _statusDot, _statusLabel, [NSView new], _startStopBtn ]],
@@ -92,7 +98,10 @@
         [self hrow:@[ [self label:@"Token"], _tokenField,
                       [self button:@"Copy" action:@selector(onCopyToken:)],
                       [self button:@"Regenerate" action:@selector(onRegen:)] ]],
-        _readOnlyCheck,
+        [self label:@"Agent write access (off = read-only):"],
+        _allowCreateCheck,
+        _allowEditCheck,
+        _allowFilesCheck,
         _autoStartCheck,
         [self label:@"Copy client setup:"],
         [self hrow:@[ [self button:@"Claude Code" action:@selector(onCopyClaude:)],
@@ -148,7 +157,7 @@
         [_logScroll.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
     ]];
 
-    [self appendLog:@"MCP Server panel ready. Phase 1 — read-only tools."];
+    [self appendLog:@"MCP Server panel ready. Read tools always on; grant write access above."];
 }
 
 // ── control actions ─────────────────────────────────────────────────────────
@@ -165,7 +174,11 @@
     [self appendLog:@"⧉ Token copied to clipboard"];
 }
 - (void)onRegen:(id)s { [_c regenerateToken]; }
-- (void)onReadOnly:(id)s  { [_c setReadOnly:(_readOnlyCheck.state == NSControlStateValueOn)]; }
+- (void)onScope:(id)s {
+    if (s == _allowCreateCheck)     [_c setAllowCreate:(_allowCreateCheck.state == NSControlStateValueOn)];
+    else if (s == _allowEditCheck)  [_c setAllowEdit:(_allowEditCheck.state  == NSControlStateValueOn)];
+    else if (s == _allowFilesCheck) [_c setAllowFiles:(_allowFilesCheck.state == NSControlStateValueOn)];
+}
 - (void)onAutoStart:(id)s { [_c setAutoStart:(_autoStartCheck.state == NSControlStateValueOn)]; }
 
 - (void)copySnippet:(NSString *)client name:(NSString *)name {
@@ -197,8 +210,10 @@
     if (![_portField.stringValue isEqualToString:[NSString stringWithFormat:@"%d", [_c serverPort]]])
         _portField.stringValue = [NSString stringWithFormat:@"%d", [_c serverPort]];
     _tokenField.stringValue = [_c authToken] ?: @"";
-    _readOnlyCheck.state  = [_c isReadOnly]  ? NSControlStateValueOn : NSControlStateValueOff;
-    _autoStartCheck.state = [_c autoStart]   ? NSControlStateValueOn : NSControlStateValueOff;
+    _allowCreateCheck.state = [_c allowCreate] ? NSControlStateValueOn : NSControlStateValueOff;
+    _allowEditCheck.state   = [_c allowEdit]   ? NSControlStateValueOn : NSControlStateValueOff;
+    _allowFilesCheck.state  = [_c allowFiles]  ? NSControlStateValueOn : NSControlStateValueOff;
+    _autoStartCheck.state   = [_c autoStart]   ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (void)appendLog:(NSString *)line {
