@@ -231,11 +231,27 @@ static BOOL nppMcpDark(NSView *v) {
                                                  forOrientation:NSLayoutConstraintOrientationVertical];
 
     // Write scopes — read tools are always on; each write category is a
-    // separate, deliberate grant (all default OFF = read-only server).
-    _allowCreateCheck = [self check:@"Allow creating new tabs"  action:@selector(onScope:)];
-    _allowEditCheck   = [self check:@"Allow editing documents"  action:@selector(onScope:)];
-    _allowFilesCheck  = [self check:@"Allow file operations (open/save/close)" action:@selector(onScope:)];
-    _autoStartCheck   = [self check:@"Start server when Nextpad++ launches" action:@selector(onAutoStart:)];
+    // separate, deliberate grant (all default OFF = read-only server). Short
+    // labels + full-text tooltips so two fit per column.
+    _allowCreateCheck = [self check:@"Allow creating tabs" action:@selector(onScope:)];
+    _allowCreateCheck.toolTip = @"Let agents open new tabs (create_document)";
+    _allowEditCheck   = [self check:@"Allow editing docs" action:@selector(onScope:)];
+    _allowEditCheck.toolTip = @"Let agents edit document text (replace/insert/apply edits)";
+    _allowFilesCheck  = [self check:@"Allow file operations" action:@selector(onScope:)];
+    _allowFilesCheck.toolTip = @"Let agents open / save / close documents";
+    _autoStartCheck   = [self check:@"Start on launch" action:@selector(onAutoStart:)];
+    _autoStartCheck.toolTip = @"Start the MCP server automatically when Nextpad++ launches";
+
+    // 2×2 grid so the four checkboxes never squish when the panel is short.
+    NSGridView *scopeGrid = [NSGridView gridViewWithViews:@[
+        @[ _allowCreateCheck, _allowEditCheck ],
+        @[ _allowFilesCheck,  _autoStartCheck ],
+    ]];
+    scopeGrid.columnSpacing = 18;
+    scopeGrid.rowSpacing = 5;
+    scopeGrid.translatesAutoresizingMaskIntoConstraints = NO;
+    [scopeGrid setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                        forOrientation:NSLayoutConstraintOrientationVertical];
 
     NSStackView *settings = [NSStackView stackViewWithViews:@[
         [self hrow:@[ _statusDot, _statusLabel, [NSView new], _startStopBtn ]],
@@ -245,10 +261,7 @@ static BOOL nppMcpDark(NSView *v) {
                       [self button:@"Copy" action:@selector(onCopyToken:)],
                       [self button:@"Regenerate" action:@selector(onRegen:)] ]],
         [self label:@"Agent write access (off = read-only):"],
-        _allowCreateCheck,
-        _allowEditCheck,
-        _allowFilesCheck,
-        _autoStartCheck,
+        scopeGrid,
         [self label:@"Copy client setup:"],
         [self hrow:@[ [self button:@"Claude Code" action:@selector(onCopyClaude:)],
                       [self button:@"Cursor / VS Code" action:@selector(onCopyCursor:)],
@@ -261,6 +274,12 @@ static BOOL nppMcpDark(NSView *v) {
     settings.translatesAutoresizingMaskIntoConstraints = NO;
     // Stretch the port/token rows to the panel width.
     [settings setHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    // Keep the settings block at its natural height — never let a short panel
+    // squish the rows together; the log card below absorbs the resize instead.
+    [settings setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                       forOrientation:NSLayoutConstraintOrientationVertical];
+    [settings setHuggingPriority:NSLayoutPriorityRequired
+                  forOrientation:NSLayoutConstraintOrientationVertical];
 
     // ── log block: a floating rounded card over the textured background ──
     _logScroll = [[_NppMcpQuietScrollView alloc] init];
@@ -286,6 +305,13 @@ static BOOL nppMcpDark(NSView *v) {
     [self addSubview:settings];
     [self addSubview:_logScroll];
 
+    // The log fills to the bottom, but that constraint YIELDS on a short panel
+    // (low priority) so the log shrinks — the fixed-height settings block never
+    // compresses. The log keeps a small non-negative height.
+    NSLayoutConstraint *logBottom =
+        [_logScroll.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-10];
+    logBottom.priority = NSLayoutPriorityDefaultLow;
+
     [NSLayoutConstraint activateConstraints:@[
         [settings.topAnchor constraintEqualToAnchor:self.topAnchor],
         [settings.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
@@ -294,7 +320,9 @@ static BOOL nppMcpDark(NSView *v) {
         [_logScroll.topAnchor constraintEqualToAnchor:settings.bottomAnchor constant:4],
         [_logScroll.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:10],
         [_logScroll.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-10],
-        [_logScroll.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-10],
+        [_logScroll.heightAnchor constraintGreaterThanOrEqualToConstant:0],
+        [_logScroll.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomAnchor constant:-10],
+        logBottom,
     ]];
 
     [self appendLog:@"MCP Server panel ready. Read tools always on; grant write access above."];

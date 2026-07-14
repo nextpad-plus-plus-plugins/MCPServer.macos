@@ -35,6 +35,19 @@ target_compile_options(NppMCP PRIVATE
 set_target_properties(NppMCP PROPERTIES PREFIX "" SUFFIX ".dylib")
 target_link_options(NppMCP PRIVATE "-Wl,-current_version,${PROJECT_VERSION}")
 
+# ── stdio↔HTTP bridge (Claude Desktop Tier 2) ────────────────────────────────
+# A tiny standalone binary Claude Desktop spawns as a local MCP "command"
+# server; it proxies stdio JSON-RPC to the localhost HTTP endpoint + bearer
+# token. Parakeet writes it into claude_desktop_config.json. Release builds
+# should Developer-ID sign + notarize it (it's an executable another app runs);
+# a local ad-hoc/linker signature is fine for development.
+add_executable(nextpad-mcp-bridge src/bridge/nextpad_mcp_bridge.mm)
+set_target_properties(nextpad-mcp-bridge PROPERTIES
+    OSX_ARCHITECTURES "arm64;x86_64")
+target_compile_options(nextpad-mcp-bridge PRIVATE
+    -Wall -Wno-unused-parameter -fobjc-arc)
+target_link_libraries(nextpad-mcp-bridge PRIVATE "-framework Foundation")
+
 # Dylib + toolbar icons. The host resolves a plugin's toolbar icon by probing
 # the plugin dir (and its resources/ subdir) for toolbar.png / toolbar_dark.png,
 # so these two files are all that's needed for a light/dark toolbar button.
@@ -42,6 +55,7 @@ target_link_options(NppMCP PRIVATE "-Wl,-current_version,${PROJECT_VERSION}")
 # plugin dir at runtime — same asset/treatment as the Parakeet panel).
 set(PLUGIN_INSTALL_DIR "$ENV{HOME}/Library/Application Support/Nextpad++/plugins/NppMCP")
 install(TARGETS NppMCP DESTINATION "${PLUGIN_INSTALL_DIR}")
+install(TARGETS nextpad-mcp-bridge RUNTIME DESTINATION "${PLUGIN_INSTALL_DIR}")
 install(FILES "${CMAKE_SOURCE_DIR}/resources/toolbar.png"
               "${CMAKE_SOURCE_DIR}/resources/toolbar_dark.png"
               "${CMAKE_SOURCE_DIR}/resources/noisy-texture.webp"
