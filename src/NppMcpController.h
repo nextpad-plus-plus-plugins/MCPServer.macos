@@ -57,6 +57,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)autoStart;
 - (void)setAutoStart:(BOOL)a;              // persist
 - (NSString *)setupSnippetForClient:(NSString *)client;  // "claude" | "cursor" | "desktop"
+- (NSString *)pluginDir;   // installed plugins/NppMCP dir (for bundled resources)
 
 @end
 

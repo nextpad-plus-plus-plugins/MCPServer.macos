@@ -38,8 +38,11 @@ target_link_options(NppMCP PRIVATE "-Wl,-current_version,${PROJECT_VERSION}")
 # Dylib + toolbar icons. The host resolves a plugin's toolbar icon by probing
 # the plugin dir (and its resources/ subdir) for toolbar.png / toolbar_dark.png,
 # so these two files are all that's needed for a light/dark toolbar button.
+# noisy-texture.webp backs the panel's textured background (loaded from the
+# plugin dir at runtime — same asset/treatment as the Parakeet panel).
 set(PLUGIN_INSTALL_DIR "$ENV{HOME}/Library/Application Support/Nextpad++/plugins/NppMCP")
 install(TARGETS NppMCP DESTINATION "${PLUGIN_INSTALL_DIR}")
 install(FILES "${CMAKE_SOURCE_DIR}/resources/toolbar.png"
               "${CMAKE_SOURCE_DIR}/resources/toolbar_dark.png"
+              "${CMAKE_SOURCE_DIR}/resources/noisy-texture.webp"
         DESTINATION "${PLUGIN_INSTALL_DIR}")

@@ -116,6 +116,16 @@ static const int kIdmFileClose = 41003;
     return [dir stringByAppendingPathComponent:@"NppMcpServer.ini"];
 }
 
+// plugins/NppMCP — the installed plugin dir (dylib + bundled resources like
+// noisy-texture.webp). The host hands us plugins/Config; the plugin dir is its
+// sibling. (Same derivation Parakeet uses.)
+- (NSString *)pluginDir {
+    char buf[2048]; buf[0] = 0;
+    [self npp:NPPM_GETPLUGINSCONFIGDIR w:sizeof(buf) l:(intptr_t)buf];
+    NSString *base = buf[0] ? [[NSString stringWithUTF8String:buf] stringByDeletingLastPathComponent] : nil;
+    return [base stringByAppendingPathComponent:@"NppMCP"];
+}
+
 - (void)loadConfig {
     NSString *path = [self configPath];
     NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
