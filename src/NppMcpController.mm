@@ -213,6 +213,15 @@ static const int kIdmFileClose = 41003;
     _panelHandle = (uint64_t)[self npp:NPPM_DMM_REGISTERPANEL
                                     w:(uintptr_t)(__bridge void *)_panel
                                     l:(intptr_t)"MCP Server"];
+    if (_panelHandle) {
+        // Panel restore across restarts (host ≥ 1.1.0; older hosts don't know
+        // the message and return 0 — safe to ignore): declare that FuncItem 0
+        // ("Show MCP Server Panel" / MNU_SHOW_PANEL, a pure toggle) re-opens
+        // this panel, Windows tTbData-dlgID style.
+        NppPanelInfo info = { "NppMCP", 0 };
+        [self npp:NPPM_DMM_SETPANELINFO w:(uintptr_t)_panelHandle
+                l:(intptr_t)&info];
+    }
     [_panel refreshFromController];
 }
 
