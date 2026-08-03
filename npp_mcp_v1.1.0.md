@@ -99,6 +99,7 @@ You don't call these tools by name — you just talk to your assistant, and it p
 | **get_caret_context** | the lines around your cursor | *"What am I looking at right now?"* |
 | **list_open_documents** | every open tab in both views, saved and untitled, active one flagged | *"Which files do I have open?"* |
 | **find_in_document** | search the **active** document (literal or regex): each match's line, column, and text | *"Find every TODO in this file."* |
+| **find_in_documents** | search **every open tab** (both views, untitled included): matches grouped per document | *"Find every TODO across all my open tabs."* |
 
 *Why this matters:* this is the difference between an assistant reasoning about a stale copy on disk and one that sees exactly what's on your screen this second.
 
@@ -155,7 +156,7 @@ Grant exactly what you're comfortable with — and no more. A great starting poi
 Just as important as what works is what **doesn't**, so you're not left wondering why an assistant "won't" do something. The MCP Server deliberately does **not** expose these — asking for them won't work:
 
 - **No running commands.** There is no terminal, shell, or "execute this" tool, by design. It won't run your tests, your build, or a script.
-- **Search is the active document only.** `find_in_document` searches the tab you're on — **not** all open tabs, not files on disk, and not a whole project folder. For "search my project," use your AI's own file tools, not this plugin.
+- **Search covers open tabs only.** `find_in_document` searches the tab you're on and `find_in_documents` searches every open tab — but **not** files on disk and not a whole project folder. For "search my project," use your AI's own file tools, not this plugin. (During an all-tabs search each tab is brought forward for a moment; your original tab comes back when it finishes.)
 - **No browsing the file system.** It can `open_file` by an **absolute path** you (or the assistant) already know, but it can't list folders, glob, or explore your disk.
 - **No find-and-replace across files.** Edits apply to a document you have open; there's no project-wide rewrite.
 - **No editor chrome.** It can't run menu commands, change Preferences, drive other plugins, manage Git, toggle themes, or click buttons for you.

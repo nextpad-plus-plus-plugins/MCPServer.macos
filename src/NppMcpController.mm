@@ -477,6 +477,20 @@ static const int kIdmFileClose = 41003;
                  @"whole_word": @{ @"type": @"boolean" },
                  @"max_results":@{ @"type": @"integer", @"description": @"cap (default 200)" } },
              @"required": @[ @"query" ] } },
+      @{ @"name": @"find_in_documents",
+         @"description": @"Search ALL open tabs (both views, untitled included) and return matches "
+                          @"grouped per document with each document's content_sha256. Tabs are briefly "
+                          @"activated during the sweep; the active tab is restored afterwards.",
+         @"inputSchema": @{ @"type": @"object",
+             @"properties": @{
+                 @"query":      @{ @"type": @"string" },
+                 @"regex":      @{ @"type": @"boolean", @"description": @"treat query as a regular expression" },
+                 @"match_case": @{ @"type": @"boolean" },
+                 @"whole_word": @{ @"type": @"boolean" },
+                 @"max_results":@{ @"type": @"integer", @"description": @"global cap across all documents (default 200)" },
+                 @"buffer_ids": @{ @"type": @"array", @"items": @{ @"type": @"string" },
+                                   @"description": @"restrict the sweep to these buffers (from list_open_documents)" } },
+             @"required": @[ @"query" ] } },
     ] mutableCopy];
 
     if (_cfgAllowCreate) {
@@ -598,6 +612,7 @@ static const int kIdmFileClose = 41003;
     if ([name isEqualToString:@"get_caret_context"])    return [self toolCaretContext:a isError:err];
     if ([name isEqualToString:@"list_open_documents"])  return [self toolListOpenDocuments:err];
     if ([name isEqualToString:@"find_in_document"])      return [self toolFind:a isError:err];
+    if ([name isEqualToString:@"find_in_documents"])     return [self toolFindAll:a isError:err];
     // Phase 2 write tools (single-phase; scope already checked in mcpCallTool).
     if ([name isEqualToString:@"replace_selection"])    return [self toolReplaceSelection:a isError:err];
     if ([name isEqualToString:@"insert_at_caret"])      return [self toolInsertAtCaret:a isError:err];
@@ -910,12 +925,25 @@ static NSDictionary<NSString *, NSNumber *> *nppLangNameToType(void) {
     intptr_t maxResults = [a[@"max_results"] isKindOfClass:[NSNumber class]]
                           ? MAX(1, [a[@"max_results"] integerValue]) : 200;
 
+    NSMutableArray *matches = [NSMutableArray array];
+    BOOL truncated = [self collectMatchesOn:h query:query flags:flags
+                                      limit:maxResults into:matches];
+    return [self jsonString:@{
+        @"query": query, @"match_count": @(matches.count), @"truncated": @(truncated),
+        @"matches": matches
+    }];
+}
+
+// Shared match-collection loop (find_in_document / find_in_documents).
+// Appends up to `limit` match dicts to `out`; returns YES when the limit cut
+// the scan short. Runs on the handle's CURRENT document.
+- (BOOL)collectMatchesOn:(NppHandle)h query:(NSString *)query flags:(int)flags
+                   limit:(intptr_t)limit into:(NSMutableArray *)out {
     const char *q = query.UTF8String;
     intptr_t qLen = (intptr_t)strlen(q);
     intptr_t docLen = [self sci:h m:SCI_GETLENGTH w:0 l:0];
 
     [self sci:h m:SCI_SETSEARCHFLAGS w:(uintptr_t)flags l:0];
-    NSMutableArray *matches = [NSMutableArray array];
     intptr_t from = 0;
     BOOL truncated = NO;
     while (from <= docLen) {
@@ -929,14 +957,93 @@ static NSDictionary<NSString *, NSNumber *> *nppLangNameToType(void) {
         intptr_t lineStart = [self sci:h m:SCI_POSITIONFROMLINE w:(uintptr_t)line l:0];
         intptr_t lineEnd   = [self sci:h m:SCI_GETLINEENDPOSITION w:(uintptr_t)line l:0];
         NSString *lineText = [self editorTextFrom:lineStart to:lineEnd onSci:h];
-        if ((intptr_t)matches.count >= maxResults) { truncated = YES; break; }
-        [matches addObject:@{ @"line": @(line + 1), @"column": @(col + 1),
-                              @"position": @(pos), @"line_text": lineText }];
+        if ((intptr_t)out.count >= limit) { truncated = YES; break; }
+        [out addObject:@{ @"line": @(line + 1), @"column": @(col + 1),
+                          @"position": @(pos), @"line_text": lineText }];
         from = (matchEnd > pos) ? matchEnd : pos + 1;   // avoid zero-length infinite loop
     }
+    return truncated;
+}
+
+// find_in_documents — search EVERY open tab (both views, untitled included).
+// The host gives plugins no background-document access, so this sweeps by
+// activating each tab and searching the current pane, then re-activates the
+// tab that was active before the call. Per-tab caret/scroll are untouched
+// (each tab owns its ScintillaView).
+- (NSString *)toolFindAll:(NSDictionary *)a isError:(BOOL *)err {
+    NSString *query = [a[@"query"] isKindOfClass:[NSString class]] ? a[@"query"] : nil;
+    if (!query.length) return [self errText:@"Missing 'query'" isError:err];
+
+    int flags = 0;
+    if ([a[@"match_case"] boolValue]) flags |= SCFIND_MATCHCASE;
+    if ([a[@"whole_word"] boolValue]) flags |= SCFIND_WHOLEWORD;
+    if ([a[@"regex"]      boolValue]) flags |= SCFIND_REGEXP;
+    intptr_t maxResults = [a[@"max_results"] isKindOfClass:[NSNumber class]]
+                          ? MAX(1, [a[@"max_results"] integerValue]) : 200;
+
+    // Optional buffer_ids filter — restrict the sweep to those tabs.
+    NSMutableSet *only = nil;
+    NSArray *idsIn = [a[@"buffer_ids"] isKindOfClass:[NSArray class]] ? a[@"buffer_ids"] : nil;
+    if (idsIn) {
+        only = [NSMutableSet set];
+        for (id bid in idsIn) {
+            intptr_t v = nppParseBufferId(bid);
+            if (!v) return [self errText:@"Invalid entry in 'buffer_ids'" isError:err];
+            [only addObject:@(v)];
+        }
+        if (!only.count) return [self errText:@"'buffer_ids' must be non-empty when given" isError:err];
+    }
+
+    intptr_t originalId = [self npp:NPPM_GETCURRENTBUFFERID w:0 l:0];
+    NSMutableArray *docs = [NSMutableArray array];
+    intptr_t searched = 0, totalMatches = 0;
+    BOOL truncated = NO;
+
+    for (int view = 0; view <= 1 && !truncated; view++) {
+        intptr_t n = [self npp:NPPM_GETNBOPENFILES w:0 l:(view == 0 ? PRIMARY_VIEW : SECOND_VIEW)];
+        for (intptr_t i = 0; i < n && !truncated; i++) {
+            intptr_t bufId = [self npp:NPPM_GETBUFFERIDFROMPOS w:(uintptr_t)i l:view];
+            if (!bufId) continue;
+            if (only && ![only containsObject:@(bufId)]) continue;
+            if (![self activateBufferId:bufId]) continue;   // vanished mid-sweep
+            searched++;
+
+            NppHandle h = [self curSci];
+            if (!h) continue;
+            NSMutableArray *matches = [NSMutableArray array];
+            truncated = [self collectMatchesOn:h query:query flags:flags
+                                         limit:(maxResults - totalMatches) into:matches];
+            if (!matches.count) continue;
+            totalMatches += (intptr_t)matches.count;
+
+            char pathBuf[2048]; pathBuf[0] = 0;
+            [self npp:NPPM_GETFULLPATHFROMBUFFERID w:(uintptr_t)bufId l:(intptr_t)pathBuf];
+            BOOL untitled = pathBuf[0] == 0;
+            NSString *path = untitled ? nil : [NSString stringWithUTF8String:pathBuf];
+            [docs addObject:@{
+                @"buffer_id": [NSString stringWithFormat:@"0x%lx", (unsigned long)bufId],
+                @"path": path ?: [NSNull null],
+                @"filename": path ? path.lastPathComponent : [NSNull null],
+                @"is_untitled": @(untitled),
+                @"view": view == 0 ? @"main" : @"sub",
+                @"match_count": @(matches.count),
+                @"matches": matches,
+                @"content_sha256": [self docSha256:h],
+            }];
+        }
+    }
+
+    // Put the user back on the tab they were on.
+    if (originalId) [self activateBufferId:originalId];
+
     return [self jsonString:@{
-        @"query": query, @"match_count": @(matches.count), @"truncated": @(truncated),
-        @"matches": matches
+        @"query": query,
+        @"searched_document_count": @(searched),
+        @"total_match_count": @(totalMatches),
+        @"documents": docs,
+        @"truncated": @(truncated),
+        @"note": @"Tabs are briefly activated during the sweep; the previously "
+                 @"active tab has been restored."
     }];
 }
 
