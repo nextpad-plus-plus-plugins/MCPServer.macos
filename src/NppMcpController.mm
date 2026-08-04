@@ -360,6 +360,7 @@ static const int kIdmFileClose = 41003;
     dispatch_once(&once, ^{
         map = @{
             @"create_document":   @"create",
+            @"replace_in_documents": @"edit",
             @"replace_selection": @"edit",
             @"insert_at_caret":   @"edit",
             @"apply_text_edits":  @"edit",
@@ -507,6 +508,26 @@ static const int kIdmFileClose = 41003;
     }
     if (_cfgAllowEdit) {
         [tools addObjectsFromArray:@[
+          @{ @"name": @"replace_in_documents",
+             @"description": @"Find-and-replace across ALL open tabs (both views, untitled included). "
+                              @"Same flags as find_in_documents; regex replacements support \\1-\\9 "
+                              @"group references. One undo step per document; documents are modified "
+                              @"but NOT saved. Set dry_run to preview per-document counts without "
+                              @"changing anything. Tabs are briefly activated during the sweep; the "
+                              @"active tab is restored afterwards.",
+             @"inputSchema": @{ @"type": @"object",
+                 @"properties": @{
+                     @"query":       @{ @"type": @"string" },
+                     @"replacement": @{ @"type": @"string", @"description": @"empty string deletes matches" },
+                     @"regex":       @{ @"type": @"boolean", @"description": @"treat query as a regular expression" },
+                     @"match_case":  @{ @"type": @"boolean" },
+                     @"whole_word":  @{ @"type": @"boolean" },
+                     @"dry_run":     @{ @"type": @"boolean", @"description": @"count would-be replacements without modifying anything" },
+                     @"buffer_ids":  @{ @"type": @"array", @"items": @{ @"type": @"string" },
+                                        @"description": @"restrict the sweep to these buffers (from list_open_documents)" },
+                     @"expected_sha256s": @{ @"type": @"object",
+                                             @"description": @"optional map of buffer_id to content_sha256; a document whose content changed since is skipped (reported as sha_mismatch)" } },
+                 @"required": @[ @"query", @"replacement" ] } },
           @{ @"name": @"replace_selection",
              @"description": @"Replace the current selection in the active document with text "
                              @"(inserts at the caret when nothing is selected). One undo step.",
@@ -613,6 +634,7 @@ static const int kIdmFileClose = 41003;
     if ([name isEqualToString:@"list_open_documents"])  return [self toolListOpenDocuments:err];
     if ([name isEqualToString:@"find_in_document"])      return [self toolFind:a isError:err];
     if ([name isEqualToString:@"find_in_documents"])     return [self toolFindAll:a isError:err];
+    if ([name isEqualToString:@"replace_in_documents"]) return [self toolReplaceAll:a isError:err];
     // Phase 2 write tools (single-phase; scope already checked in mcpCallTool).
     if ([name isEqualToString:@"replace_selection"])    return [self toolReplaceSelection:a isError:err];
     if ([name isEqualToString:@"insert_at_caret"])      return [self toolInsertAtCaret:a isError:err];
@@ -753,7 +775,7 @@ static NSDictionary<NSString *, NSNumber *> *nppLangNameToType(void) {
                                           @"files":  @(_cfgAllowFiles) } },
         @"host":   @{ @"app": @"Nextpad++", @"version": ver,
                       @"npp_api_compat": [NSString stringWithFormat:@"%ld.%ld", (long)(v >> 16), (long)(v & 0xFFFF)] },
-        @"plugin": @{ @"name": @"nextpad-mcp", @"version": @"1.1.0", @"phase": @2 },
+        @"plugin": @{ @"name": @"nextpad-mcp", @"version": @"1.0.0", @"phase": @2 },
         @"tool_count": @([self toolDefinitions].count)
     }];
 }
@@ -1044,6 +1066,173 @@ static NSDictionary<NSString *, NSNumber *> *nppLangNameToType(void) {
         @"truncated": @(truncated),
         @"note": @"Tabs are briefly activated during the sweep; the previously "
                  @"active tab has been restored."
+    }];
+}
+
+// Count matches without materializing them (dry-run path of replace).
+- (intptr_t)countMatchesOn:(NppHandle)h query:(NSString *)query flags:(int)flags {
+    const char *q = query.UTF8String;
+    intptr_t qLen = (intptr_t)strlen(q);
+    intptr_t docLen = [self sci:h m:SCI_GETLENGTH w:0 l:0];
+    [self sci:h m:SCI_SETSEARCHFLAGS w:(uintptr_t)flags l:0];
+    intptr_t from = 0, count = 0;
+    while (from <= docLen) {
+        [self sci:h m:SCI_SETTARGETSTART w:(uintptr_t)from l:0];
+        [self sci:h m:SCI_SETTARGETEND   w:(uintptr_t)docLen l:0];
+        intptr_t pos = [self sci:h m:SCI_SEARCHINTARGET w:(uintptr_t)qLen l:(intptr_t)q];
+        if (pos < 0) break;
+        count++;
+        intptr_t matchEnd = [self sci:h m:SCI_GETTARGETEND w:0 l:0];
+        from = (matchEnd > pos) ? matchEnd : pos + 1;   // zero-length safety
+    }
+    return count;
+}
+
+// Replace every match in the handle's current document. `repl` must already be
+// EOL-normalized for this document. The document length is re-read every
+// iteration (it changes as we replace); the from-advance guard keeps
+// zero-length regex matches from looping forever.
+- (intptr_t)replaceAllOn:(NppHandle)h query:(NSString *)query
+             replacement:(NSString *)repl flags:(int)flags regex:(BOOL)isRegex {
+    const char *q = query.UTF8String;
+    intptr_t qLen = (intptr_t)strlen(q);
+    const char *r = repl.UTF8String;
+    [self sci:h m:SCI_SETSEARCHFLAGS w:(uintptr_t)flags l:0];
+    intptr_t from = 0, count = 0;
+    while (from <= [self sci:h m:SCI_GETLENGTH w:0 l:0]) {
+        [self sci:h m:SCI_SETTARGETSTART w:(uintptr_t)from l:0];
+        [self sci:h m:SCI_SETTARGETEND
+              w:(uintptr_t)[self sci:h m:SCI_GETLENGTH w:0 l:0] l:0];
+        intptr_t pos = [self sci:h m:SCI_SEARCHINTARGET w:(uintptr_t)qLen l:(intptr_t)q];
+        if (pos < 0) break;
+        [self sci:h m:(isRegex ? SCI_REPLACETARGETRE : SCI_REPLACETARGET)
+              w:(uintptr_t)(intptr_t)-1 l:(intptr_t)r];
+        count++;
+        intptr_t newEnd = [self sci:h m:SCI_GETTARGETEND w:0 l:0];
+        from = (newEnd > pos) ? newEnd : pos + 1;       // zero-length safety
+    }
+    return count;
+}
+
+// replace_in_documents — find-and-replace across every open tab (same
+// activation sweep as find_in_documents). One undo unit PER DOCUMENT (Cmd+Z
+// in a tab reverts that tab). Documents are modified but NOT saved.
+- (NSString *)toolReplaceAll:(NSDictionary *)a isError:(BOOL *)err {
+    NSString *query = [a[@"query"] isKindOfClass:[NSString class]] ? a[@"query"] : nil;
+    if (!query.length) return [self errText:@"Missing 'query'" isError:err];
+    NSString *replacement = [a[@"replacement"] isKindOfClass:[NSString class]] ? a[@"replacement"] : nil;
+    if (!replacement) return [self errText:@"Missing 'replacement' (empty string deletes matches)" isError:err];
+
+    BOOL isRegex = [a[@"regex"] boolValue];
+    int flags = 0;
+    if ([a[@"match_case"] boolValue]) flags |= SCFIND_MATCHCASE;
+    if ([a[@"whole_word"] boolValue]) flags |= SCFIND_WHOLEWORD;
+    if (isRegex)                      flags |= SCFIND_REGEXP;
+    BOOL dryRun = [a[@"dry_run"] boolValue];
+
+    NSMutableSet *only = nil;
+    NSArray *idsIn = [a[@"buffer_ids"] isKindOfClass:[NSArray class]] ? a[@"buffer_ids"] : nil;
+    if (idsIn) {
+        only = [NSMutableSet set];
+        for (id bid in idsIn) {
+            intptr_t v = nppParseBufferId(bid);
+            if (!v) return [self errText:@"Invalid entry in 'buffer_ids'" isError:err];
+            [only addObject:@(v)];
+        }
+        if (!only.count) return [self errText:@"'buffer_ids' must be non-empty when given" isError:err];
+    }
+    NSDictionary *expectShas = [a[@"expected_sha256s"] isKindOfClass:[NSDictionary class]]
+                               ? a[@"expected_sha256s"] : nil;
+
+    intptr_t originalId = [self npp:NPPM_GETCURRENTBUFFERID w:0 l:0];
+    NSMutableArray *docs = [NSMutableArray array];
+    NSMutableArray *skipped = [NSMutableArray array];
+    intptr_t searched = 0, total = 0;
+
+    for (int view = 0; view <= 1; view++) {
+        intptr_t n = [self npp:NPPM_GETNBOPENFILES w:0 l:(view == 0 ? PRIMARY_VIEW : SECOND_VIEW)];
+        for (intptr_t i = 0; i < n; i++) {
+            intptr_t bufId = [self npp:NPPM_GETBUFFERIDFROMPOS w:(uintptr_t)i l:view];
+            if (!bufId) continue;
+            if (only && ![only containsObject:@(bufId)]) continue;
+            if (![self activateBufferId:bufId]) continue;   // vanished mid-sweep
+            searched++;
+
+            NppHandle h = [self curSci];
+            if (!h) continue;
+            NSString *idStr = [NSString stringWithFormat:@"0x%lx", (unsigned long)bufId];
+
+            char pathBuf[2048]; pathBuf[0] = 0;
+            [self npp:NPPM_GETFULLPATHFROMBUFFERID w:(uintptr_t)bufId l:(intptr_t)pathBuf];
+            BOOL untitled = pathBuf[0] == 0;
+            NSString *path = untitled ? nil : [NSString stringWithUTF8String:pathBuf];
+            NSDictionary *meta = @{
+                @"buffer_id": idStr,
+                @"path": path ?: [NSNull null],
+                @"filename": path ? path.lastPathComponent : [NSNull null],
+                @"is_untitled": @(untitled),
+                @"view": view == 0 ? @"main" : @"sub",
+            };
+
+            // Never write into a read-only document.
+            if (!dryRun && [self sci:h m:SCI_GETREADONLY w:0 l:0]) {
+                NSMutableDictionary *e = [meta mutableCopy];
+                e[@"skipped"] = @"read_only";
+                [skipped addObject:e];
+                continue;
+            }
+            // Optimistic concurrency, per document: a stale sha skips the doc.
+            NSString *expect = [expectShas[idStr] isKindOfClass:[NSString class]]
+                               ? expectShas[idStr] : nil;
+            if (!dryRun && expect.length) {
+                NSString *now = [self docSha256:h];
+                if ([now caseInsensitiveCompare:expect] != NSOrderedSame) {
+                    NSMutableDictionary *e = [meta mutableCopy];
+                    e[@"skipped"] = @"sha_mismatch";
+                    e[@"current_sha256"] = now;
+                    [skipped addObject:e];
+                    continue;
+                }
+            }
+
+            intptr_t count;
+            if (dryRun) {
+                count = [self countMatchesOn:h query:query flags:flags];
+                if (!count) continue;
+                NSMutableDictionary *e = [meta mutableCopy];
+                e[@"would_replace_count"] = @(count);
+                [docs addObject:e];
+            } else {
+                NSString *norm = [self normalizeEOLs:replacement forSci:h];
+                [self sci:h m:SCI_BEGINUNDOACTION w:0 l:0];
+                count = [self replaceAllOn:h query:query replacement:norm
+                                     flags:flags regex:isRegex];
+                [self sci:h m:SCI_ENDUNDOACTION w:0 l:0];
+                if (!count) continue;
+                NSMutableDictionary *e = [meta mutableCopy];
+                e[@"replaced_count"] = @(count);
+                e[@"content_sha256"] = [self docSha256:h];
+                [docs addObject:e];
+            }
+            total += count;
+        }
+    }
+
+    if (originalId) [self activateBufferId:originalId];
+
+    return [self jsonString:@{
+        @"query": query,
+        @"replacement": replacement,
+        @"dry_run": @(dryRun),
+        @"searched_document_count": @(searched),
+        dryRun ? @"total_would_replace" : @"total_replaced": @(total),
+        @"documents": docs,
+        @"skipped": skipped,
+        @"note": dryRun
+            ? @"Dry run: nothing was modified."
+            : @"Documents were modified but NOT saved (use save_all / "
+              @"save_document). Each document is one undo step (Cmd+Z in its "
+              @"tab reverts it). The previously active tab has been restored."
     }];
 }
 
