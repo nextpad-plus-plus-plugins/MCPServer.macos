@@ -258,7 +258,7 @@ static BOOL sendAll(int fd, const void *data, size_t len) {
         NSDictionary *result = @{
             @"protocolVersion": pv,
             @"capabilities": @{ @"tools": @{ @"listChanged": @NO } },
-            @"serverInfo": @{ @"name": @"nextpad-mcp", @"version": @"1.0.0" },
+            @"serverInfo": @{ @"name": @"nextpad-mcp", @"version": @"1.0.1" },
             @"instructions": @"Nextpad++ editor. Tools read the live editor state — the active "
                              @"document (including unsaved edits), the current selection/caret, "
                              @"the list of open files, and in-document search. Use these to see "

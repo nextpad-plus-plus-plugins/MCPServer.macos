@@ -99,7 +99,11 @@ static const int kIdmFileClose = 41003;
         if (_items && _showPanelSlot >= 0 && _showPanelSlot < _itemCount)
             [self npp:NPPM_ADDTOOLBARICON_FORDARKMODE
                     w:(uintptr_t)_items[_showPanelSlot]._cmdID l:0];
-    } else if (code == NPPN_SHUTDOWN || code == NPPN_BEFORESHUTDOWN) {
+    } else if (code == NPPN_SHUTDOWN) {
+        // NPPN_SHUTDOWN only: BEFORESHUTDOWN can be followed by
+        // NPPN_CANCELSHUTDOWN (user cancels the quit, host 1.1.5+), and a
+        // teardown here would leave the MCP server stopped and the panel
+        // dead for the rest of the session. SHUTDOWN is final on every host.
         [_server stop];
         if (_panelHandle) { [self npp:NPPM_DMM_UNREGISTERPANEL w:(uintptr_t)_panelHandle l:0]; _panelHandle = 0; }
     }
@@ -775,7 +779,7 @@ static NSDictionary<NSString *, NSNumber *> *nppLangNameToType(void) {
                                           @"files":  @(_cfgAllowFiles) } },
         @"host":   @{ @"app": @"Nextpad++", @"version": ver,
                       @"npp_api_compat": [NSString stringWithFormat:@"%ld.%ld", (long)(v >> 16), (long)(v & 0xFFFF)] },
-        @"plugin": @{ @"name": @"nextpad-mcp", @"version": @"1.0.0", @"phase": @2 },
+        @"plugin": @{ @"name": @"nextpad-mcp", @"version": @"1.0.1", @"phase": @2 },
         @"tool_count": @([self toolDefinitions].count)
     }];
 }
