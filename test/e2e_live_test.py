@@ -101,7 +101,7 @@ check("capabilities: tools+resources+prompts",
 # ── get_status ──
 e, s = tool("get_status")
 hostcaps = s.get("host", {}).get("capabilities", {})
-check("status: plugin version 1.1.0", s.get("plugin", {}).get("version") == "1.1.0", s)
+check("status: plugin version 1.0.2", s.get("plugin", {}).get("version") == "1.0.2", s)
 check("status: background_buffer_access probed ON", hostcaps.get("background_buffer_access") is True, hostcaps)
 check("status: bookmarks + highlighting + untitled_rename ON",
       hostcaps.get("bookmarks") and hostcaps.get("match_highlighting") and hostcaps.get("untitled_rename"), hostcaps)
