@@ -91,8 +91,10 @@ static BOOL nppMcpDark(NSView *v) {
     NSTextField   *_tokenField;   // token shown in full (2 lines, char-wrapped)
     NSButton      *_allowCreateCheck;   // write scope: create new tabs
     NSButton      *_allowEditCheck;     // write scope: edit buffers
-    NSButton      *_allowFilesCheck;    // write scope: file/tab operations
+    NSButton      *_allowFilesCheck;    // write scope: file/tab/session operations
+    NSButton      *_allowAutomationCheck; // write scope: menu commands / macros / plugin msgs
     NSButton      *_autoStartCheck;
+    NSTextField   *_clientLabel;        // presence: last client + live streams
 
     NSTextView    *_logView;
     _NppMcpQuietScrollView *_logScroll;
@@ -236,16 +238,24 @@ static BOOL nppMcpDark(NSView *v) {
     _allowCreateCheck = [self check:@"Allow creating tabs" action:@selector(onScope:)];
     _allowCreateCheck.toolTip = @"Let agents open new tabs (create_document)";
     _allowEditCheck   = [self check:@"Allow editing docs" action:@selector(onScope:)];
-    _allowEditCheck.toolTip = @"Let agents edit document text (replace/insert/apply edits)";
+    _allowEditCheck.toolTip = @"Let agents edit document text (replace/insert/apply edits, "
+                              @"bookmarks, highlights, renaming untitled tabs)";
     _allowFilesCheck  = [self check:@"Allow file operations" action:@selector(onScope:)];
-    _allowFilesCheck.toolTip = @"Let agents open / save / close documents";
+    _allowFilesCheck.toolTip = @"Let agents open / save / close documents and save/load sessions";
+    _allowAutomationCheck = [self check:@"Allow automation" action:@selector(onScope:)];
+    _allowAutomationCheck.toolTip = @"Let agents run menu commands (text transforms, EOL/encoding "
+                                    @"conversion), your saved macros, and whitelisted "
+                                    @"plugin-to-plugin messages";
     _autoStartCheck   = [self check:@"Start on launch" action:@selector(onAutoStart:)];
     _autoStartCheck.toolTip = @"Start the MCP server automatically when Nextpad++ launches";
 
-    // 2×2 grid so the four checkboxes never squish when the panel is short.
+    _clientLabel = [self label:@""];
+
+    // Grid so the five checkboxes never squish when the panel is short.
     NSGridView *scopeGrid = [NSGridView gridViewWithViews:@[
         @[ _allowCreateCheck, _allowEditCheck ],
-        @[ _allowFilesCheck,  _autoStartCheck ],
+        @[ _allowFilesCheck,  _allowAutomationCheck ],
+        @[ _autoStartCheck,   [NSView new] ],
     ]];
     scopeGrid.columnSpacing = 18;
     scopeGrid.rowSpacing = 5;
@@ -255,6 +265,7 @@ static BOOL nppMcpDark(NSView *v) {
 
     NSStackView *settings = [NSStackView stackViewWithViews:@[
         [self hrow:@[ _statusDot, _statusLabel, [NSView new], _startStopBtn ]],
+        _clientLabel,
         [self hrow:@[ [self label:@"Port"], _portField,
                       [self button:@"Apply" action:@selector(onPort:)] ]],
         [self hrow:@[ [self label:@"Token"], _tokenField,
@@ -346,6 +357,7 @@ static BOOL nppMcpDark(NSView *v) {
     if (s == _allowCreateCheck)     [_c setAllowCreate:(_allowCreateCheck.state == NSControlStateValueOn)];
     else if (s == _allowEditCheck)  [_c setAllowEdit:(_allowEditCheck.state  == NSControlStateValueOn)];
     else if (s == _allowFilesCheck) [_c setAllowFiles:(_allowFilesCheck.state == NSControlStateValueOn)];
+    else if (s == _allowAutomationCheck) [_c setAllowAutomation:(_allowAutomationCheck.state == NSControlStateValueOn)];
 }
 - (void)onAutoStart:(id)s { [_c setAutoStart:(_autoStartCheck.state == NSControlStateValueOn)]; }
 
@@ -383,7 +395,18 @@ static BOOL nppMcpDark(NSView *v) {
     _allowCreateCheck.state = [_c allowCreate] ? NSControlStateValueOn : NSControlStateValueOff;
     _allowEditCheck.state   = [_c allowEdit]   ? NSControlStateValueOn : NSControlStateValueOff;
     _allowFilesCheck.state  = [_c allowFiles]  ? NSControlStateValueOn : NSControlStateValueOff;
+    _allowAutomationCheck.state = [_c allowAutomation] ? NSControlStateValueOn : NSControlStateValueOff;
     _autoStartCheck.state   = [_c autoStart]   ? NSControlStateValueOn : NSControlStateValueOff;
+
+    NSString *client = [_c lastClientName];
+    int streams = [_c streamCount];
+    if (running && client.length)
+        _clientLabel.stringValue = [NSString stringWithFormat:@"Client: %@%@", client,
+            streams ? [NSString stringWithFormat:@" · %d live stream%s", streams, streams == 1 ? "" : "s"] : @""];
+    else if (running)
+        _clientLabel.stringValue = @"No client connected yet";
+    else
+        _clientLabel.stringValue = @"";
 }
 
 - (void)appendLog:(NSString *)line {

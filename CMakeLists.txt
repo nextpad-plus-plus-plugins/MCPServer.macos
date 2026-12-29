@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(NppMCP VERSION 1.0.1 LANGUAGES CXX OBJCXX)
+project(NppMCP VERSION 1.1.0 LANGUAGES CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_OBJCXX_STANDARD 17)
@@ -18,8 +18,14 @@ set(SCINTILLA_INCLUDE  "${NPP_MACOS_DIR}/scintilla/include")
 add_library(NppMCP SHARED
     src/PluginEntry.mm
     src/NppMcpServer.mm
+    src/NppMcpCatalog.mm
     src/NppMcpController.mm
     src/NppMcpPanel.mm)
+
+# Single source of truth for the plugin version: CMake's project version is
+# baked into the dylib's current_version AND handed to the code (serverInfo,
+# get_status) — the two can never drift again.
+target_compile_definitions(NppMCP PRIVATE NPPMCP_VERSION_STR="${PROJECT_VERSION}")
 
 target_include_directories(NppMCP PRIVATE
     ${CMAKE_SOURCE_DIR}/src

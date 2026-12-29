@@ -52,8 +52,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setAllowCreate:(BOOL)v;            // persist
 - (BOOL)allowEdit;                         // buffer-editing tools
 - (void)setAllowEdit:(BOOL)v;              // persist
-- (BOOL)allowFiles;                        // open/save/close/activate/reload
+- (BOOL)allowFiles;                        // open/save/close/activate/reload + sessions
 - (void)setAllowFiles:(BOOL)v;             // persist
+- (BOOL)allowAutomation;                   // run_menu_command / run_macro / plugin_message
+- (void)setAllowAutomation:(BOOL)v;        // persist
+- (nullable NSString *)lastClientName;     // last MCP client that initialized
+- (int)streamCount;                        // live SSE streams (presence line)
 - (BOOL)autoStart;
 - (void)setAutoStart:(BOOL)a;              // persist
 - (NSString *)setupSnippetForClient:(NSString *)client;  // "claude" | "cursor" | "desktop"
