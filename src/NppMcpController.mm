@@ -52,6 +52,7 @@ static NSString *const kUriWorkspace      = @"nextpad://workspace";
     // Host capabilities, probed once at NPPN_READY (GETNPPVERSION is a fixed
     // 8.7 on this host — NEVER version-gate, always probe behavior).
     BOOL           _capBufRouting;    // SCI_* routed by buffer id (host 1.1.5+)
+    BOOL           _capSymbols;       // NPPM_GETFUNCTIONLISTJSON (capability ping)
     intptr_t       _bookmarkMarker;   // NPPM_GETBOOKMARKID result (0 = unsupported)
     intptr_t       _indicator;        // NPPM_ALLOCATEINDICATOR id (0 = none)
 
@@ -167,11 +168,18 @@ static NSString *const kUriWorkspace      = @"nextpad://workspace";
     if ([self npp:NPPM_ALLOCATEINDICATOR w:1 l:(intptr_t)&indicator] && indicator > 0)
         _indicator = indicator;
 
+    // Function List JSON (host 1.1.6-era): the documented capability ping —
+    // buffer NULL + bufferSize (size_t)-1 answers 1 with NO parse. Old hosts
+    // fall to the default handler and return 0.
+    NppFunctionListJson ping = { sizeof(NppFunctionListJson), NULL, (size_t)-1, 0 };
+    _capSymbols = [self npp:NPPM_GETFUNCTIONLISTJSON w:0 l:(intptr_t)&ping] != 0;
+
     [self mcpLog:[NSString stringWithFormat:
-        @"⚙ Host capabilities: background-buffer access %@ · bookmarks %@ · highlight indicator %@",
+        @"⚙ Host capabilities: background-buffer access %@ · bookmarks %@ · highlight indicator %@ · document symbols %@",
         _capBufRouting ? @"ON" : @"off (activate-first fallback)",
         _bookmarkMarker ? [NSString stringWithFormat:@"ON (marker %ld)", (long)_bookmarkMarker] : @"off",
-        _indicator ? [NSString stringWithFormat:@"ON (#%ld)", (long)_indicator] : @"off"]];
+        _indicator ? [NSString stringWithFormat:@"ON (#%ld)", (long)_indicator] : @"off",
+        _capSymbols ? @"ON" : @"off"]];
 }
 
 // Treat buffer-routing as the 1.1.5 feature-family marker (SETUNTITLEDNAME,
@@ -607,7 +615,11 @@ static NSString *const kUriWorkspace      = @"nextpad://workspace";
                  || [name isEqualToString:@"open_file"]
                  || [name isEqualToString:@"close_document"]
                  || [name isEqualToString:@"run_menu_command"]
-                 || [name isEqualToString:@"run_macro"];
+                 || [name isEqualToString:@"run_macro"]
+                 // Not two-phase, but it must run on the SERVER thread: the
+                 // host snapshots text on main itself and parses on the
+                 // calling thread — on main, a huge document would block UI.
+                 || [name isEqualToString:@"get_document_symbols"];
     if (twoPhase && [NSThread isMainThread]) {
         if (isError) *isError = YES;
         return [self jsonString:@{ @"error": @"internal: two-phase tool called on main thread" }];
@@ -624,6 +636,8 @@ static NSString *const kUriWorkspace      = @"nextpad://workspace";
             out = [self toolRunMenuCommandTwoPhase:arguments isError:&err];
         else if ([name isEqualToString:@"run_macro"])
             out = [self toolRunMacroTwoPhase:arguments isError:&err];
+        else if ([name isEqualToString:@"get_document_symbols"])
+            out = [self toolDocumentSymbolsOnServerThread:arguments isError:&err];
         else
             out = [self toolCloseDocumentTwoPhase:arguments isError:&err];
     } else {
@@ -715,6 +729,16 @@ static NSString *const kUriWorkspace      = @"nextpad://workspace";
          @"inputSchema": emptyObj },
     ] mutableCopy];
 
+    if (_capSymbols) {
+        [tools addObject:
+          @{ @"name": @"get_document_symbols",
+             @"description": @"The symbol outline of a document (functions, classes/containers "
+                             @"with their methods, each with its 1-based line) — the editor's "
+                             @"Function List, as data. Great for navigating big files: pair with "
+                             @"set_selection to jump the user to a symbol.",
+             @"inputSchema": @{ @"type": @"object", @"properties": @{
+                 @"buffer_id": bufferIdProp } } }];
+    }
     if (_bookmarkMarker) {
         [tools addObject:
           @{ @"name": @"list_bookmarks",
@@ -1173,7 +1197,8 @@ static NSDictionary<NSString *, NSNumber *> *nppLangNameToType(void) {
                           @"background_buffer_access": @(_capBufRouting),
                           @"bookmarks": @(_bookmarkMarker != 0),
                           @"match_highlighting": @(_indicator != 0),
-                          @"untitled_rename": @([self host115]) } },
+                          @"untitled_rename": @([self host115]),
+                          @"document_symbols": @(_capSymbols) } },
         @"plugin": @{ @"name": @"nextpad-mcp", @"version": @NPPMCP_VERSION_STR },
         @"tool_count": @([self toolDefinitions].count)
     }];
@@ -2489,6 +2514,85 @@ static NSDictionary<NSString *, NSNumber *> *nppLangNameToType(void) {
     if (!sent && err) *err = YES;
     [self mcpLog:[NSString stringWithFormat:@"▶ run_macro '%@' (%@)", name, sent ? @"ok" : @"failed"]];
     return result;
+}
+
+// Recursive symbol count over the host's {name,line,kind[,children]} tree.
+static NSInteger nppCountSymbols(NSArray *items) {
+    NSInteger total = 0;
+    for (id it in items) {
+        if (![it isKindOfClass:[NSDictionary class]]) continue;
+        total++;
+        NSArray *kids = ((NSDictionary *)it)[@"children"];
+        if ([kids isKindOfClass:[NSArray class]]) total += nppCountSymbols(kids);
+    }
+    return total;
+}
+
+// get_document_symbols — runs on the SERVER thread (see mcpCallTool): the
+// host snapshots the buffer text on main itself and parses on OUR thread, so
+// a slow parse of a huge document never stalls the UI.
+- (NSString *)toolDocumentSymbolsOnServerThread:(NSDictionary *)a isError:(BOOL *)err {
+    if (!_capSymbols) {
+        if (err) *err = YES;
+        return [self jsonString:@{ @"error":
+            @"This host cannot report document symbols (needs a newer Nextpad++)" }];
+    }
+    intptr_t bufId = 0;   // 0 = active buffer, per the host contract
+    if (a[@"buffer_id"]) {
+        bufId = nppParseBufferId(a[@"buffer_id"]);
+        if (!bufId || [self npp:NPPM_GETPOSFROMBUFFERID w:(uintptr_t)bufId l:0] < 0) {
+            if (err) *err = YES;
+            return [self jsonString:@{ @"error":
+                @"Unknown buffer_id (stale? call list_open_documents again)" }];
+        }
+    }
+
+    // Length query, then copy — looping because the document can change
+    // between the two calls (the host reports the fresh length each time).
+    NppFunctionListJson req = { sizeof(NppFunctionListJson), NULL, 0, 0 };
+    if (![self npp:NPPM_GETFUNCTIONLISTJSON w:(uintptr_t)bufId l:(intptr_t)&req]) {
+        if (err) *err = YES;
+        return [self jsonString:@{ @"error": @"The host refused the symbol scan (buffer gone?)" }];
+    }
+    NSMutableData *jsonBuf = nil;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        size_t need = req.jsonLength + 1;
+        if (need > 16 * 1024 * 1024) {
+            if (err) *err = YES;
+            return [self jsonString:@{ @"error": @"Symbol outline too large (>16MB)" }];
+        }
+        NSMutableData *candidate = [NSMutableData dataWithLength:need];
+        req.buffer = (char *)candidate.mutableBytes;
+        req.bufferSize = need;
+        if (![self npp:NPPM_GETFUNCTIONLISTJSON w:(uintptr_t)bufId l:(intptr_t)&req]) {
+            if (err) *err = YES;
+            return [self jsonString:@{ @"error": @"The host refused the symbol scan (buffer gone?)" }];
+        }
+        if (req.bufferSize > req.jsonLength) { jsonBuf = candidate; break; }   // copied
+    }
+    if (!jsonBuf) {
+        if (err) *err = YES;
+        return [self jsonString:@{ @"error": @"Document kept changing during the scan — retry" }];
+    }
+
+    NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:
+        [NSData dataWithBytes:jsonBuf.bytes length:req.jsonLength] options:0 error:nil];
+    if (![parsed isKindOfClass:[NSDictionary class]]) {
+        if (err) *err = YES;
+        return [self jsonString:@{ @"error": @"Host returned unparsable symbol JSON" }];
+    }
+
+    NSArray *symbols = [parsed[@"symbols"] isKindOfClass:[NSArray class]] ? parsed[@"symbols"] : @[];
+    NSInteger total = nppCountSymbols(symbols);
+
+    return [self jsonString:@{
+        @"buffer_id": bufId ? [NSString stringWithFormat:@"0x%lx", (unsigned long)bufId] : @"active",
+        @"language": parsed[@"language"] ?: @"",
+        @"symbol_count": @(total),
+        @"symbols": symbols,
+        @"note": @"Lines are 1-based. kind 'container' = class/struct/module; "
+                 @"pair with set_selection to jump the user to a symbol."
+    }];
 }
 
 @end

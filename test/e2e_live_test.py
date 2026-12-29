@@ -118,17 +118,19 @@ expected = {"get_status","get_active_document","get_selection","get_text","get_c
             "set_language","rename_untitled","set_bookmarks","clear_bookmarks","mark_matches",
             "clear_marks","open_file","activate_document","save_document","save_all",
             "close_document","reload_document","save_session","load_session",
-            "run_menu_command","run_macro","plugin_message"}
+            "run_menu_command","run_macro","plugin_message","get_document_symbols"}
 check(f"tools/list = full surface ({len(expected)})", expected <= names, expected - names)
+check("status: document_symbols capability ON", hostcaps.get("document_symbols") is True, hostcaps)
 
 # ── workspace shape ──
 e, docs = tool("list_open_documents")
 by_name = {}
 for d in docs["documents"]:
     if d.get("filename"): by_name[d["filename"]] = d
-check("fixtures open", {"mcp-a.txt", "mcp-b.txt", "mcp-keeper.txt"} <= set(by_name), list(by_name))
+check("fixtures open", {"mcp-a.txt", "mcp-b.txt", "mcp-keeper.txt", "mcp-sym.py"} <= set(by_name), list(by_name))
 bufA, bufB = by_name["mcp-a.txt"]["buffer_id"], by_name["mcp-b.txt"]["buffer_id"]
 bufK = by_name["mcp-keeper.txt"]["buffer_id"]
+bufS = by_name["mcp-sym.py"]["buffer_id"]
 check("per-buffer eol metadata (lf vs crlf)",
       by_name["mcp-a.txt"].get("eol") == "lf" and by_name["mcp-b.txt"].get("eol") == "crlf", by_name)
 check("per-buffer encoding + dirty metadata present",
@@ -186,6 +188,29 @@ e, r = tool("clear_bookmarks", {"buffer_id": bufA, "lines": [1]})
 check("clear one bookmark", not e and r.get("cleared_count") == 1, r)
 e, r = tool("clear_bookmarks", {"buffer_id": bufA})
 check("clear all bookmarks", not e and r.get("cleared_all") is True, r)
+
+# ── document symbols (background, by buffer_id — keeper stays active) ──
+e, r = tool("get_document_symbols", {"buffer_id": bufS})
+check("get_document_symbols ok", not e and r.get("symbol_count", 0) >= 3, r)
+check("symbols: python language", "python" in (r.get("language") or "").lower(), r)
+def flat(items, out):
+    for it in items:
+        out.append(it)
+        flat(it.get("children") or [], out)
+    return out
+allsyms = flat(r.get("symbols") or [], [])
+names_ = [s.get("name", "") for s in allsyms]
+alpha = next((s for s in allsyms if "Alpha" in s.get("name", "")), None)
+check("symbols: class Alpha is a container with methods",
+      alpha and alpha.get("kind") == "container" and
+      any("method_one" in c.get("name", "") for c in (alpha.get("children") or [])), names_)
+check("symbols: top_level function with 1-based line",
+      any("top_level" in s.get("name", "") and s.get("kind") == "function"
+          and isinstance(s.get("line"), int) and s["line"] >= 7 for s in allsyms), allsyms)
+e, act = tool("get_active_document")
+check("NO activation on background symbol scan", act.get("path", "").endswith("mcp-keeper.txt"), act)
+e, r = tool("get_document_symbols", {"buffer_id": "0xdeadbeef"})
+check("symbols: stale buffer_id refused", e, r)
 
 # ── mark_matches ──
 e, r = tool("mark_matches", {"query": "ALPHA", "buffer_id": bufA})
@@ -314,6 +339,8 @@ e, r = tool("close_document", {"buffer_id": bufA, "discard": True})
 check("cleanup: close mcp-a", not e, r)
 e, r = tool("close_document", {"buffer_id": bufB, "discard": True})
 check("cleanup: close mcp-b", not e, r)
+e, r = tool("close_document", {"buffer_id": bufS, "discard": True})
+check("cleanup: close mcp-sym", not e, r)
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
